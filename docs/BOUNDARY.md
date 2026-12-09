@@ -30,3 +30,15 @@ Reference discovery is not complete vulnerability or conformance review.
 ## Local reservation fixture
 
 The Unix fixture requires exact provider observation, active readiness and operation support before consuming a globally unique synthetic grant ID. A private pre-existing directory uses exclusive marker creation, file and directory synchronization; partial markers are spent, no refund/reset path. No actual operation follows reservation. Reopen and concurrent contention are tested; this does not establish power-loss, hostile same-UID, path-ancestor substitution, snapshot rollback, trusted issuer, cross-process identity, or real provider qualification. A missing or replaced ledger fails closed for the existing handle; a newly opened directory is not independent enrollment proof. No automatic directory creation, no CLI path or real secrets. Vault retains workload-delivery ledger ownership; this is a separate lower-level experimental operation reservation, not a competing production grant authority.
+
+## Issued catalog and retained enrollment pin
+
+The public fixture reservation entry point now resolves IDs in a bounded, immutable
+issuer snapshot rather than accepting caller-selected grant bodies. Unknown IDs,
+duplicate IDs, zero IDs and invalid scopes are denied. IDs must not be reassigned
+across snapshots by the trusted fixture issuer; snapshot authentication and
+persistent issuer state are not implemented. Reopen requires the previously
+retained device/inode pin; no automatic enrollment or replacement acceptance.
+Pins are not cryptographic identity or rollback protection; inode reuse,
+same-UID/ancestor attacks, persistent trust and power-loss remain unqualified.
+The raw reservation helper is private. No real operation or secret is accepted.

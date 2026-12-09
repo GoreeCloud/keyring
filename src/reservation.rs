@@ -18,6 +18,8 @@ pub enum Reservation {
     ReservedFixtureOnly,
     PolicyDenied(Decision),
     InvalidGrantId,
+    UnknownGrant,
+    InvalidCatalog,
     ProviderUnavailable,
     ProviderMismatch,
     ProviderUnsupported,
@@ -29,15 +31,52 @@ pub enum Reservation {
 /// same-UID writer. The directory must already exist; never initialize or
 /// repair it automatically. Snapshot rollback and power-loss resistance are
 /// not established. Every existing marker, even partial, means spent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LedgerPin {
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// Trusted test issuer snapshot. This is not authenticated or persistent.
+/// IDs must never be reassigned across snapshots by the fixture issuer.
+pub struct IssuedCatalog<'a> {
+    entries: &'a [(u64, Grant)],
+}
+impl<'a> IssuedCatalog<'a> {
+    pub fn new(entries: &'a [(u64, Grant)]) -> Result<Self, Reservation> {
+        if entries.is_empty() || entries.len() > 1024 {
+            return Err(Reservation::InvalidCatalog);
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for (id, grant) in entries {
+            if *id == 0 || !grant.scope.valid() || !ids.insert(*id) {
+                return Err(Reservation::InvalidCatalog);
+            }
+        }
+        Ok(Self { entries })
+    }
+    fn find(&self, id: u64) -> Option<&Grant> {
+        self.entries
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, grant)| grant)
+    }
+}
+
 pub struct FixtureLedger {
     path: PathBuf,
     dev: u64,
     ino: u64,
 }
 impl FixtureLedger {
-    pub fn open(path: &Path) -> Result<Self, Reservation> {
+    pub fn open(path: &Path, pin: LedgerPin) -> Result<Self, Reservation> {
         let meta = fs::symlink_metadata(path).map_err(|_| Reservation::LedgerFailure)?;
-        if !path.is_absolute() || !meta.is_dir() || meta.permissions().mode() & 0o7777 != 0o700 {
+        if !path.is_absolute()
+            || !meta.is_dir()
+            || meta.permissions().mode() & 0o7777 != 0o700
+            || meta.dev() != pin.device
+            || meta.ino() != pin.inode
+        {
             return Err(Reservation::LedgerFailure);
         }
         Ok(Self {
@@ -88,7 +127,23 @@ impl FixtureLedger {
 
     /// No actual crypto call follows this reservation. Every identity, ID,
     /// capability, time and presence value comes from trusted synthetic fixtures.
-    pub fn reserve(
+    /// Resolve a caller's ID only through the trusted fixture issuer snapshot.
+    /// No caller-provided grant body is accepted by this public entry point.
+    pub fn reserve_issued(
+        &self,
+        catalog: &IssuedCatalog<'_>,
+        id: u64,
+        key: &KeyMetadata,
+        request: FixtureRequest,
+        observation: Option<&ProviderObservation>,
+    ) -> Reservation {
+        let Some(grant) = catalog.find(id) else {
+            return Reservation::UnknownGrant;
+        };
+        self.reserve(id, key, Some(grant), request, observation)
+    }
+
+    fn reserve(
         &self,
         id: u64,
         key: &KeyMetadata,
@@ -126,7 +181,7 @@ mod tests {
     use std::os::unix::fs::{symlink, DirBuilderExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    struct Sandbox(PathBuf);
+    struct Sandbox(PathBuf, LedgerPin);
     impl Sandbox {
         fn new() -> Self {
             loop {
@@ -136,14 +191,23 @@ mod tests {
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));
                 match fs::DirBuilder::new().mode(0o700).create(&p) {
-                    Ok(()) => return Self(p),
+                    Ok(()) => {
+                        let m = fs::symlink_metadata(&p).unwrap();
+                        return Self(
+                            p,
+                            LedgerPin {
+                                device: m.dev(),
+                                inode: m.ino(),
+                            },
+                        );
+                    }
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                     Err(e) => panic!("fixture directory: {e}"),
                 }
             }
         }
         fn ledger(&self) -> FixtureLedger {
-            FixtureLedger::open(&self.0).unwrap()
+            FixtureLedger::open(&self.0, self.1).unwrap()
         }
     }
     impl Drop for Sandbox {
@@ -375,7 +439,7 @@ mod tests {
             Reservation::LedgerFailure
         );
         assert!(!s.0.exists());
-        assert!(FixtureLedger::open(&s.0).is_err());
+        assert!(FixtureLedger::open(&s.0, s.1).is_err());
     }
     #[test]
     fn directory_replacement_denied_for_existing_handle() {
@@ -396,8 +460,105 @@ mod tests {
         let s = Sandbox::new();
         let link = s.0.join("link");
         symlink(&s.0, &link).unwrap();
-        assert!(FixtureLedger::open(&link).is_err());
+        assert!(FixtureLedger::open(&link, s.1).is_err());
         fs::set_permissions(&s.0, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(FixtureLedger::open(&s.0).is_err());
+        assert!(FixtureLedger::open(&s.0, s.1).is_err());
+    }
+    #[test]
+    fn issued_catalog_rejects_duplicate_zero_and_empty() {
+        let (_, g, _, _) = fixture();
+        for entries in [
+            vec![],
+            vec![(0, g)],
+            vec![(1, g), (1, g)],
+            vec![(
+                1,
+                Grant {
+                    scope: Scope { key: 0, ..g.scope },
+                    ..g
+                },
+            )],
+        ] {
+            assert!(matches!(
+                IssuedCatalog::new(&entries),
+                Err(Reservation::InvalidCatalog)
+            ));
+        }
+        let entries = (1..=1025).map(|id| (id, g)).collect::<Vec<_>>();
+        assert!(matches!(
+            IssuedCatalog::new(&entries),
+            Err(Reservation::InvalidCatalog)
+        ));
+    }
+    #[test]
+    fn unissued_id_cannot_refresh_spent_grant() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        let entries = [(1, g)];
+        let c = IssuedCatalog::new(&entries).unwrap();
+        let l = s.ledger();
+        assert_eq!(
+            l.reserve_issued(&c, 1, &k, r, Some(&p)),
+            Reservation::ReservedFixtureOnly
+        );
+        assert_eq!(
+            l.reserve_issued(&c, 2, &k, r, Some(&p)),
+            Reservation::UnknownGrant
+        );
+        assert_eq!(
+            l.reserve_issued(&c, 1, &k, r, Some(&p)),
+            Reservation::AlreadySpent
+        );
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 1);
+    }
+    #[test]
+    fn catalog_binds_scope_and_revocation() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        let l = s.ledger();
+        let entries = [
+            (
+                1,
+                Grant {
+                    scope: Scope { key: 8, ..g.scope },
+                    ..g
+                },
+            ),
+            (2, Grant { revoked: true, ..g }),
+        ];
+        let c = IssuedCatalog::new(&entries).unwrap();
+        assert_eq!(
+            l.reserve_issued(&c, 1, &k, r, Some(&p)),
+            Reservation::PolicyDenied(Decision::ScopeMismatch)
+        );
+        assert_eq!(
+            l.reserve_issued(&c, 2, &k, r, Some(&p)),
+            Reservation::PolicyDenied(Decision::RevokedGrant)
+        );
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 0);
+    }
+    #[test]
+    fn reopen_requires_retained_pin() {
+        let s = Sandbox::new();
+        let other = Sandbox::new();
+        assert!(FixtureLedger::open(&other.0, s.1).is_err());
+        assert!(FixtureLedger::open(
+            &s.0,
+            LedgerPin {
+                device: s.1.device,
+                inode: s.1.inode ^ 1
+            }
+        )
+        .is_err());
+        assert!(FixtureLedger::open(&s.0, s.1).is_ok());
+    }
+    #[test]
+    fn replaced_directory_cannot_reopen_with_old_pin() {
+        let s = Sandbox::new();
+        let moved = Sandbox::new();
+        let old = moved.0.join("old");
+        fs::rename(&s.0, &old).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&s.0).unwrap();
+        assert!(FixtureLedger::open(&s.0, s.1).is_err());
     }
 }
