@@ -2229,5 +2229,574 @@ mod persistence {
             assert!(state.rotate(&w, &changed_tip, &n, &cert, &proof).is_err());
             assert!(state.rotate(&w, &g, &n, &cert, &proof).is_ok());
         }
+
+        // Durable test-only lifecycle journal. The external owner retains
+        // the exact latest pin AND state; disk is never a trust source.
+        const JOURNAL_DOMAIN: &[u8] = b"goreecloud/keyring/lifecycle-journal/v1\0";
+        const STATE_DOMAIN: &[u8] = b"goreecloud/keyring/lifecycle-state/v1\0";
+        const MAX_EVENTS: u64 = 33;
+        const MAX_STATE: usize = STATE_DOMAIN.len() + 4 * 8 + 4 * 32 + 1 + MAX_RETIRED * 32;
+        const MAX_EVENT: usize = JOURNAL_DOMAIN.len() + 8 + 32 + 8 + MAX_STATE + 32 + 64;
+        impl TrustState {
+            fn state_bytes(&self) -> Result<Vec<u8>, ()> {
+                let c = &self.genesis.checkpoint;
+                if self.retired.len() > MAX_RETIRED
+                    || self.witness == [0; 32]
+                    || c.signer == [0; 32]
+                    || c.signer == self.witness
+                    || self.genesis.head == [0; 32]
+                    || c.tenant == 0
+                    || c.collection == 0
+                    || c.epoch == 0
+                {
+                    return Err(());
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                let mut out = STATE_DOMAIN.to_vec();
+                for n in [c.tenant, c.collection, c.epoch, self.retired.len() as u64] {
+                    out.extend_from_slice(&n.to_be_bytes());
+                }
+                for x in [self.genesis.head, c.manifest_hash, c.signer, self.witness] {
+                    out.extend_from_slice(&x);
+                }
+                out.push(u8::from(self.frozen));
+                for key in &self.retired {
+                    if *key == [0; 32]
+                        || *key == c.signer
+                        || *key == self.witness
+                        || !seen.insert(*key)
+                    {
+                        return Err(());
+                    }
+                    out.extend_from_slice(key);
+                }
+                Ok(out)
+            }
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct StatePin {
+            sequence: u64,
+            head: [u8; 32],
+        }
+        struct Journal<'a> {
+            dir: &'a Directory,
+            root: [u8; 32],
+            public: [u8; 32],
+        }
+        enum Decision<'a> {
+            Rotate {
+                next: &'a Checkpoint,
+                certificate: &'a [u8],
+                proof: &'a VerifiedRecovery<'a>,
+            },
+            Freeze {
+                certificate: &'a [u8],
+            },
+        }
+        impl Journal<'_> {
+            fn slot(&self, sequence: u64) -> PathBuf {
+                self.dir
+                    .anchored()
+                    .join(format!("lifecycle-{sequence:016x}.bin"))
+            }
+            fn inventory(&self, count: u64) -> Result<(), ()> {
+                if count > MAX_EVENTS {
+                    return Err(());
+                }
+                self.dir.check()?;
+                let mut seen = std::collections::BTreeSet::new();
+                for entry in fs::read_dir(self.dir.anchored()).map_err(|_| ())? {
+                    if seen.len() >= count as usize {
+                        return Err(());
+                    }
+                    let n = entry
+                        .map_err(|_| ())?
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| ())?;
+                    let hex = n
+                        .strip_prefix("lifecycle-")
+                        .and_then(|s| s.strip_suffix(".bin"))
+                        .ok_or(())?;
+                    if hex.len() != 16 {
+                        return Err(());
+                    }
+                    let seq = u64::from_str_radix(hex, 16).map_err(|_| ())?;
+                    if format!("{seq:016x}") != hex || seq == 0 || seq > count || !seen.insert(seq)
+                    {
+                        return Err(());
+                    }
+                }
+                if seen.len() != count as usize {
+                    return Err(());
+                }
+                self.dir.check()
+            }
+            fn read(&self, sequence: u64) -> Result<Vec<u8>, ()> {
+                self.dir.check()?;
+                let path = self.slot(sequence);
+                let f = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                    .open(&path)
+                    .map_err(|_| ())?;
+                let m = f.metadata().map_err(|_| ())?;
+                if !m.is_file()
+                    || m.mode() & 0o7777 != 0o600
+                    || m.nlink() != 1
+                    || m.uid() != self.dir.fd.metadata().map_err(|_| ())?.uid()
+                    || m.len() > MAX_EVENT as u64
+                {
+                    return Err(());
+                }
+                let mut bytes = Vec::new();
+                (&f).take((MAX_EVENT + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| ())?;
+                let same = |x: &fs::Metadata| {
+                    x.is_file()
+                        && x.dev() == m.dev()
+                        && x.ino() == m.ino()
+                        && x.mode() == m.mode()
+                        && x.uid() == m.uid()
+                        && x.nlink() == 1
+                        && x.len() == m.len()
+                        && x.mtime() == m.mtime()
+                        && x.mtime_nsec() == m.mtime_nsec()
+                        && x.ctime() == m.ctime()
+                        && x.ctime_nsec() == m.ctime_nsec()
+                };
+                if bytes.len() as u64 != m.len()
+                    || !same(&f.metadata().map_err(|_| ())?)
+                    || !same(&fs::symlink_metadata(path).map_err(|_| ())?)
+                {
+                    return Err(());
+                }
+                self.dir.check()?;
+                Ok(bytes)
+            }
+            fn verify_event<'a>(
+                &self,
+                bytes: &'a [u8],
+                seq: u64,
+                previous: [u8; 32],
+            ) -> Result<&'a [u8], ()> {
+                if bytes.len() > MAX_EVENT {
+                    return Err(());
+                }
+                let (body, sig) = bytes
+                    .split_at_checked(bytes.len().checked_sub(64).ok_or(())?)
+                    .ok_or(())?;
+                let rest = body.strip_prefix(JOURNAL_DOMAIN).ok_or(())?;
+                let (header, tail) = rest.split_at_checked(48).ok_or(())?;
+                if header[..8] != seq.to_be_bytes() || header[8..40] != previous {
+                    return Err(());
+                }
+                let size = usize::try_from(u64::from_be_bytes(
+                    header[40..48].try_into().map_err(|_| ())?,
+                ))
+                .map_err(|_| ())?;
+                if size > MAX_STATE || tail.len() != size + 32 {
+                    return Err(());
+                }
+                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, self.public)
+                    .verify(body, sig)
+                    .map_err(|_| ())?;
+                Ok(&tail[..size])
+            }
+            fn verify(&self, pin: StatePin, state: &TrustState) -> Result<(), ()> {
+                if state.witness != self.public || self.root == [0; 32] || pin.head == [0; 32] {
+                    return Err(());
+                }
+                let expected = state.state_bytes()?;
+                self.inventory(pin.sequence)?;
+                let mut head = self.root;
+                if pin.sequence == 0 && (hash(&expected) != self.root || pin.head != self.root) {
+                    return Err(());
+                }
+                for sequence in 1..=pin.sequence {
+                    let wire = self.read(sequence)?;
+                    let stored = self.verify_event(&wire, sequence, head)?;
+                    if sequence == pin.sequence && stored != expected {
+                        return Err(());
+                    }
+                    head = hash(&wire);
+                }
+                if head != pin.head {
+                    return Err(());
+                }
+                self.inventory(pin.sequence)
+            }
+            fn commit(
+                &self,
+                prior: (StatePin, &TrustState),
+                chain: (&Witness<'_>, &Anchor),
+                decision: Decision<'_>,
+                authority: &Ed25519KeyPair,
+            ) -> Result<(StatePin, TrustState), ()> {
+                self.commit_with(prior, chain, decision, authority, |f, b| {
+                    f.write_all(b).map_err(|_| ())
+                })
+            }
+            fn commit_with(
+                &self,
+                prior: (StatePin, &TrustState),
+                chain: (&Witness<'_>, &Anchor),
+                decision: Decision<'_>,
+                authority: &Ed25519KeyPair,
+                write: impl FnOnce(&mut File, &[u8]) -> Result<(), ()>,
+            ) -> Result<(StatePin, TrustState), ()> {
+                let (pin, state) = prior;
+                let (w, tip) = chain;
+                self.verify(pin, state)?;
+                if public(authority) != self.public
+                    || (self.dir.dev, self.dir.ino) == (w.dir.dev, w.dir.ino)
+                {
+                    return Err(());
+                }
+                let (next, cert) = match decision {
+                    Decision::Rotate {
+                        next,
+                        certificate,
+                        proof,
+                    } => {
+                        if (self.dir.dev, self.dir.ino)
+                            == (proof.destination.dev, proof.destination.ino)
+                        {
+                            return Err(());
+                        }
+                        (state.rotate(w, tip, next, certificate, proof)?, certificate)
+                    }
+                    Decision::Freeze { certificate } => {
+                        (state.freeze(w, tip, certificate)?, certificate)
+                    }
+                };
+                let sequence = pin.sequence.checked_add(1).ok_or(())?;
+                if sequence > MAX_EVENTS {
+                    return Err(());
+                }
+                let state_bytes = next.state_bytes()?;
+                let mut wire = JOURNAL_DOMAIN.to_vec();
+                wire.extend_from_slice(&sequence.to_be_bytes());
+                wire.extend_from_slice(&pin.head);
+                wire.extend_from_slice(&(state_bytes.len() as u64).to_be_bytes());
+                wire.extend_from_slice(&state_bytes);
+                wire.extend_from_slice(&hash(cert));
+                wire.extend_from_slice(authority.sign(&wire).as_ref());
+                self.verify(pin, state)?;
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(self.slot(sequence))
+                    .map_err(|_| ())?;
+                write(&mut f, &wire)?;
+                f.sync_all().map_err(|_| ())?;
+                self.dir.fd.sync_all().map_err(|_| ())?;
+                let result = StatePin {
+                    sequence,
+                    head: hash(&wire),
+                };
+                self.verify(result, &next)?;
+                Ok((result, next))
+            }
+        }
+        fn freeze_cert(state: &TrustState, tip: &Anchor, authority: &Ed25519KeyPair) -> Vec<u8> {
+            let mut b = state.bound_state(FREEZE_DOMAIN, tip).unwrap();
+            b.extend_from_slice(authority.sign(&b).as_ref());
+            b
+        }
+        #[test]
+        fn journal_freeze_reopens_and_rejects_old_state() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let authority = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+            };
+            let pin = StatePin {
+                sequence: 0,
+                head: root,
+            };
+            let cert = freeze_cert(&state, &g, &authority);
+            let (next, frozen) = j
+                .commit(
+                    (pin, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &authority,
+                )
+                .unwrap();
+            let reopen = js.directory();
+            let r = Journal {
+                dir: &reopen,
+                root,
+                public: public(&authority),
+            };
+            assert!(r.verify(next, &frozen).is_ok());
+            assert!(r.verify(pin, &state).is_err());
+            assert!(r.verify(next, &state).is_err());
+            assert!(frozen.verify_active(&w, &g).is_err());
+            assert!(j
+                .commit(
+                    (pin, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &authority
+                )
+                .is_err());
+        }
+        #[test]
+        fn journal_rotation_then_freeze_verifies_both_links() {
+            let (raw, m, wires, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+            };
+            let pin = StatePin {
+                sequence: 0,
+                head: root,
+            };
+            let n = Checkpoint::retain(&m, public(&new));
+            let bytes = m.canonical().unwrap();
+            let sig = new.sign(&bytes);
+            let dest = Sandbox::new();
+            let d = dest.directory();
+            restore_wire(&n, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+            let proof = VerifiedRecovery {
+                manifest: &bytes,
+                signature: sig.as_ref(),
+                raw: &raw,
+                destination: &d,
+            };
+            let cert = certificate(&state, &g, &n, [&old, &new, &authority]);
+            let (p1, rotated) = j
+                .commit(
+                    (pin, &state),
+                    (&w, &g),
+                    Decision::Rotate {
+                        next: &n,
+                        certificate: &cert,
+                        proof: &proof,
+                    },
+                    &authority,
+                )
+                .unwrap();
+            let ns = Sandbox::new();
+            let nd = ns.directory();
+            let nw = Witness {
+                dir: &nd,
+                public: public(&authority),
+            };
+            let freeze = freeze_cert(&rotated, &rotated.genesis, &authority);
+            let (p2, frozen) = j
+                .commit(
+                    (p1, &rotated),
+                    (&nw, &rotated.genesis),
+                    Decision::Freeze {
+                        certificate: &freeze,
+                    },
+                    &authority,
+                )
+                .unwrap();
+            assert!(j.verify(p2, &frozen).is_ok());
+            assert!(j.verify(p1, &rotated).is_err());
+            fs::remove_file(j.slot(1)).unwrap();
+            assert!(j.verify(p2, &frozen).is_err());
+        }
+        #[test]
+        fn journal_partial_write_blocks_retry_and_reopen() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let authority = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+            };
+            let pin = StatePin {
+                sequence: 0,
+                head: root,
+            };
+            let cert = freeze_cert(&state, &g, &authority);
+            assert!(j
+                .commit_with(
+                    (pin, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &authority,
+                    |f, b| {
+                        f.write_all(&b[..16]).unwrap();
+                        f.sync_all().unwrap();
+                        Err(())
+                    }
+                )
+                .is_err());
+            assert_eq!(fs::metadata(j.slot(1)).unwrap().len(), 16);
+            assert!(j.verify(pin, &state).is_err());
+            assert!(j
+                .commit(
+                    (pin, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &authority
+                )
+                .is_err());
+        }
+        #[test]
+        fn journal_tampering_wrong_authority_and_head_denied() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let authority = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+            };
+            let pin = StatePin {
+                sequence: 0,
+                head: root,
+            };
+            let cert = freeze_cert(&state, &g, &authority);
+            assert!(j
+                .commit(
+                    (pin, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &signer()
+                )
+                .is_err());
+            let (p, frozen) = j
+                .commit(
+                    (pin, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &authority,
+                )
+                .unwrap();
+            assert!(j.verify(StatePin { head: root, ..p }, &frozen).is_err());
+            let mut wire = fs::read(j.slot(1)).unwrap();
+            let last = wire.len() - 1;
+            wire[last] ^= 1;
+            fs::write(j.slot(1), &wire).unwrap();
+            assert!(j.verify(p, &frozen).is_err());
+        }
+        #[test]
+        fn journal_conflicting_rotation_and_freeze_only_one_wins() {
+            let (raw, m, wires, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+            };
+            let pin = StatePin {
+                sequence: 0,
+                head: root,
+            };
+            let n = Checkpoint::retain(&m, public(&new));
+            let bytes = m.canonical().unwrap();
+            let sig = new.sign(&bytes);
+            let dest = Sandbox::new();
+            let d = dest.directory();
+            restore_wire(&n, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+            let proof = VerifiedRecovery {
+                manifest: &bytes,
+                signature: sig.as_ref(),
+                raw: &raw,
+                destination: &d,
+            };
+            let rotate = certificate(&state, &g, &n, [&old, &new, &authority]);
+            let freeze = freeze_cert(&state, &g, &authority);
+            let results = std::thread::scope(|t| {
+                let a = t.spawn(|| {
+                    j.commit(
+                        (pin, &state),
+                        (&w, &g),
+                        Decision::Rotate {
+                            next: &n,
+                            certificate: &rotate,
+                            proof: &proof,
+                        },
+                        &authority,
+                    )
+                });
+                let b = t.spawn(|| {
+                    j.commit(
+                        (pin, &state),
+                        (&w, &g),
+                        Decision::Freeze {
+                            certificate: &freeze,
+                        },
+                        &authority,
+                    )
+                });
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            let winners = results
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>();
+            assert_eq!(winners.len(), 1);
+            assert!(j.verify(winners[0].0, &winners[0].1).is_ok());
+        }
     }
 }
