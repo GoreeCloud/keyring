@@ -2232,11 +2232,12 @@ mod persistence {
 
         // Durable test-only lifecycle journal. The external owner retains
         // the exact latest pin AND state; disk is never a trust source.
-        const JOURNAL_DOMAIN: &[u8] = b"goreecloud/keyring/lifecycle-journal/v1\0";
+        const JOURNAL_DOMAIN: &[u8] = b"goreecloud/keyring/lifecycle-journal/v2\0";
         const STATE_DOMAIN: &[u8] = b"goreecloud/keyring/lifecycle-state/v1\0";
         const MAX_EVENTS: u64 = 33;
         const MAX_STATE: usize = STATE_DOMAIN.len() + 4 * 8 + 4 * 32 + 1 + MAX_RETIRED * 32;
-        const MAX_EVENT: usize = JOURNAL_DOMAIN.len() + 8 + 32 + 8 + MAX_STATE + 32 + 64;
+        const MAX_CERT: usize = ROTATE_DOMAIN.len() + 4 * 8 + 5 * 32 + MAX_RETIRED * 32 + 72 + 192;
+        const MAX_EVENT: usize = JOURNAL_DOMAIN.len() + 8 + 32 + 8 + MAX_STATE + 8 + MAX_CERT + 64;
         impl TrustState {
             fn state_bytes(&self) -> Result<Vec<u8>, ()> {
                 let c = &self.genesis.checkpoint;
@@ -2282,6 +2283,7 @@ mod persistence {
             dir: &'a Directory,
             root: [u8; 32],
             public: [u8; 32],
+            initial: &'a TrustState,
         }
         enum Decision<'a> {
             Rotate {
@@ -2380,7 +2382,7 @@ mod persistence {
                 bytes: &'a [u8],
                 seq: u64,
                 previous: [u8; 32],
-            ) -> Result<&'a [u8], ()> {
+            ) -> Result<(&'a [u8], &'a [u8]), ()> {
                 if bytes.len() > MAX_EVENT {
                     return Err(());
                 }
@@ -2396,28 +2398,39 @@ mod persistence {
                     header[40..48].try_into().map_err(|_| ())?,
                 ))
                 .map_err(|_| ())?;
-                if size > MAX_STATE || tail.len() != size + 32 {
+                if size > MAX_STATE {
+                    return Err(());
+                }
+                let (state, tail) = tail.split_at_checked(size).ok_or(())?;
+                let (length, cert) = tail.split_at_checked(8).ok_or(())?;
+                let count = usize::try_from(u64::from_be_bytes(length.try_into().map_err(|_| ())?))
+                    .map_err(|_| ())?;
+                if count > MAX_CERT || cert.len() != count {
                     return Err(());
                 }
                 ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, self.public)
                     .verify(body, sig)
                     .map_err(|_| ())?;
-                Ok(&tail[..size])
+                Ok((state, cert))
             }
-            fn verify(&self, pin: StatePin, state: &TrustState) -> Result<(), ()> {
-                if state.witness != self.public || self.root == [0; 32] || pin.head == [0; 32] {
+            fn reconstruct(&self, pin: StatePin) -> Result<TrustState, ()> {
+                if self.initial.witness != self.public
+                    || self.root == [0; 32]
+                    || pin.head == [0; 32]
+                    || self.initial.frozen
+                    || !self.initial.retired.is_empty()
+                    || hash(&self.initial.state_bytes()?) != self.root
+                {
                     return Err(());
                 }
-                let expected = state.state_bytes()?;
                 self.inventory(pin.sequence)?;
                 let mut head = self.root;
-                if pin.sequence == 0 && (hash(&expected) != self.root || pin.head != self.root) {
-                    return Err(());
-                }
+                let mut state = self.initial.clone();
                 for sequence in 1..=pin.sequence {
                     let wire = self.read(sequence)?;
-                    let stored = self.verify_event(&wire, sequence, head)?;
-                    if sequence == pin.sequence && stored != expected {
+                    let (stored, cert) = self.verify_event(&wire, sequence, head)?;
+                    state = replay_decision(&state, cert)?;
+                    if stored != state.state_bytes()? {
                         return Err(());
                     }
                     head = hash(&wire);
@@ -2425,7 +2438,14 @@ mod persistence {
                 if head != pin.head {
                     return Err(());
                 }
-                self.inventory(pin.sequence)
+                self.inventory(pin.sequence)?;
+                Ok(state)
+            }
+            fn verify(&self, pin: StatePin, state: &TrustState) -> Result<(), ()> {
+                if self.reconstruct(pin)?.state_bytes()? != state.state_bytes()? {
+                    return Err(());
+                }
+                Ok(())
             }
             fn commit(
                 &self,
@@ -2476,13 +2496,7 @@ mod persistence {
                     return Err(());
                 }
                 let state_bytes = next.state_bytes()?;
-                let mut wire = JOURNAL_DOMAIN.to_vec();
-                wire.extend_from_slice(&sequence.to_be_bytes());
-                wire.extend_from_slice(&pin.head);
-                wire.extend_from_slice(&(state_bytes.len() as u64).to_be_bytes());
-                wire.extend_from_slice(&state_bytes);
-                wire.extend_from_slice(&hash(cert));
-                wire.extend_from_slice(authority.sign(&wire).as_ref());
+                let wire = event_wire(sequence, pin.head, &state_bytes, cert, authority)?;
                 self.verify(pin, state)?;
                 let mut f = OpenOptions::new()
                     .write(true)
@@ -2499,6 +2513,121 @@ mod persistence {
                 };
                 self.verify(result, &next)?;
                 Ok((result, next))
+            }
+        }
+        fn event_wire(
+            sequence: u64,
+            previous: [u8; 32],
+            state: &[u8],
+            certificate: &[u8],
+            authority: &Ed25519KeyPair,
+        ) -> Result<Vec<u8>, ()> {
+            if sequence == 0
+                || sequence > MAX_EVENTS
+                || state.len() > MAX_STATE
+                || certificate.len() > MAX_CERT
+            {
+                return Err(());
+            }
+            let mut wire = JOURNAL_DOMAIN.to_vec();
+            wire.extend_from_slice(&sequence.to_be_bytes());
+            wire.extend_from_slice(&previous);
+            wire.extend_from_slice(&(state.len() as u64).to_be_bytes());
+            wire.extend_from_slice(state);
+            wire.extend_from_slice(&(certificate.len() as u64).to_be_bytes());
+            wire.extend_from_slice(certificate);
+            wire.extend_from_slice(authority.sign(&wire).as_ref());
+            Ok(wire)
+        }
+
+        // Replay certificates from the retained initial state, independently
+        // checking the original authorization signatures, not just the event
+        // signature. Historical on-disk recovery is attested by the witness;
+        // it is not re-executed by this metadata-only replay.
+        fn replay_decision(state: &TrustState, cert: &[u8]) -> Result<TrustState, ()> {
+            let (domain, rotation) = if cert.starts_with(ROTATE_DOMAIN) {
+                (ROTATE_DOMAIN, true)
+            } else if cert.starts_with(FREEZE_DOMAIN) {
+                (FREEZE_DOMAIN, false)
+            } else {
+                return Err(());
+            };
+            let rest = cert.strip_prefix(domain).ok_or(())?;
+            let header = rest.get(..128).ok_or(())?;
+            let number = |start: usize| -> Result<u64, ()> {
+                Ok(u64::from_be_bytes(
+                    header[start..start + 8].try_into().map_err(|_| ())?,
+                ))
+            };
+            let field = |start: usize| -> Result<[u8; 32], ()> {
+                header[start..start + 32].try_into().map_err(|_| ())
+            };
+            let tip = Anchor {
+                checkpoint: Checkpoint {
+                    tenant: number(0)?,
+                    collection: number(8)?,
+                    epoch: number(16)?,
+                    manifest_hash: field(64)?,
+                    signer: field(96)?,
+                },
+                head: field(32)?,
+            };
+            let g = &state.genesis.checkpoint;
+            let c = &tip.checkpoint;
+            if state.frozen
+                || (c.tenant, c.collection, c.signer) != (g.tenant, g.collection, g.signer)
+                || c.epoch.checked_sub(g.epoch).ok_or(())? > MAX_CHAIN
+                || tip.head == [0; 32]
+                || (c.epoch == g.epoch && !same_anchor(&tip, &state.genesis))
+            {
+                return Err(());
+            }
+            let prefix = state.bound_state(domain, &tip)?;
+            if rotation {
+                let end = prefix.len().checked_add(72).ok_or(())?;
+                if cert.len() != end + 192 {
+                    return Err(());
+                }
+                let next_bytes = &cert[prefix.len()..end];
+                let next = Checkpoint {
+                    tenant: c.tenant,
+                    collection: c.collection,
+                    epoch: u64::from_be_bytes(next_bytes[..8].try_into().map_err(|_| ())?),
+                    manifest_hash: next_bytes[8..40].try_into().map_err(|_| ())?,
+                    signer: next_bytes[40..72].try_into().map_err(|_| ())?,
+                };
+                let body = state.rotation_body(&tip, &next)?;
+                if body != cert[..end] {
+                    return Err(());
+                }
+                for (index, key) in [c.signer, next.signer, state.witness].iter().enumerate() {
+                    let offset = end + index * 64;
+                    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+                        .verify(&body, &cert[offset..offset + 64])
+                        .map_err(|_| ())?;
+                }
+                let mut retired = state.retired.clone();
+                retired.push(c.signer);
+                Ok(TrustState {
+                    genesis: Anchor {
+                        checkpoint: next,
+                        head: hash(cert),
+                    },
+                    witness: state.witness,
+                    retired,
+                    frozen: false,
+                })
+            } else {
+                if cert.len() != prefix.len() + 64 || cert[..prefix.len()] != prefix {
+                    return Err(());
+                }
+                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, state.witness)
+                    .verify(&prefix, &cert[prefix.len()..])
+                    .map_err(|_| ())?;
+                let mut next = state.clone();
+                next.genesis = tip;
+                next.frozen = true;
+                Ok(next)
             }
         }
         fn freeze_cert(state: &TrustState, tip: &Anchor, authority: &Ed25519KeyPair) -> Vec<u8> {
@@ -2525,6 +2654,7 @@ mod persistence {
                 dir: &jd,
                 root,
                 public: public(&authority),
+                initial: &state,
             };
             let pin = StatePin {
                 sequence: 0,
@@ -2544,6 +2674,7 @@ mod persistence {
                 dir: &reopen,
                 root,
                 public: public(&authority),
+                initial: &state,
             };
             assert!(r.verify(next, &frozen).is_ok());
             assert!(r.verify(pin, &state).is_err());
@@ -2578,6 +2709,7 @@ mod persistence {
                 dir: &jd,
                 root,
                 public: public(&authority),
+                initial: &state,
             };
             let pin = StatePin {
                 sequence: 0,
@@ -2649,6 +2781,7 @@ mod persistence {
                 dir: &jd,
                 root,
                 public: public(&authority),
+                initial: &state,
             };
             let pin = StatePin {
                 sequence: 0,
@@ -2698,6 +2831,7 @@ mod persistence {
                 dir: &jd,
                 root,
                 public: public(&authority),
+                initial: &state,
             };
             let pin = StatePin {
                 sequence: 0,
@@ -2747,6 +2881,7 @@ mod persistence {
                 dir: &jd,
                 root,
                 public: public(&authority),
+                initial: &state,
             };
             let pin = StatePin {
                 sequence: 0,
@@ -2797,6 +2932,199 @@ mod persistence {
                 .collect::<Vec<_>>();
             assert_eq!(winners.len(), 1);
             assert!(j.verify(winners[0].0, &winners[0].1).is_ok());
+        }
+
+        #[test]
+        fn complete_certificates_reconstruct_latest_state_without_latest_state_copy() {
+            let (raw, m, wires, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+                initial: &state,
+            };
+            let pin = StatePin {
+                sequence: 0,
+                head: root,
+            };
+            let n = Checkpoint::retain(&m, public(&new));
+            let bytes = m.canonical().unwrap();
+            let sig = new.sign(&bytes);
+            let dest = Sandbox::new();
+            let d = dest.directory();
+            restore_wire(&n, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+            let proof = VerifiedRecovery {
+                manifest: &bytes,
+                signature: sig.as_ref(),
+                raw: &raw,
+                destination: &d,
+            };
+            let cert = certificate(&state, &g, &n, [&old, &new, &authority]);
+            let (p1, rotated) = j
+                .commit(
+                    (pin, &state),
+                    (&w, &g),
+                    Decision::Rotate {
+                        next: &n,
+                        certificate: &cert,
+                        proof: &proof,
+                    },
+                    &authority,
+                )
+                .unwrap();
+            let raw1 = j.read(1).unwrap();
+            let (_, retained) = j.verify_event(&raw1, 1, root).unwrap();
+            assert_eq!(retained, cert);
+            let ns = Sandbox::new();
+            let nd = ns.directory();
+            let nw = Witness {
+                dir: &nd,
+                public: public(&authority),
+            };
+            let freeze = freeze_cert(&rotated, &rotated.genesis, &authority);
+            let (p2, frozen) = j
+                .commit(
+                    (p1, &rotated),
+                    (&nw, &rotated.genesis),
+                    Decision::Freeze {
+                        certificate: &freeze,
+                    },
+                    &authority,
+                )
+                .unwrap();
+            let expected = frozen.state_bytes().unwrap();
+            drop(frozen);
+            drop(rotated);
+            let reopened = js.directory();
+            let r = Journal {
+                dir: &reopened,
+                root,
+                public: public(&authority),
+                initial: &state,
+            };
+            let restored = r.reconstruct(p2).unwrap();
+            assert_eq!(restored.state_bytes().unwrap(), expected);
+            assert!(restored.frozen);
+            assert_eq!(restored.retired, vec![public(&old)]);
+            assert!(r.reconstruct(p1).is_err());
+        }
+        #[test]
+        fn replay_checks_all_rotation_signatures_even_with_valid_event_signature() {
+            let (_, m, _, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+                initial: &state,
+            };
+            let n = Checkpoint::retain(&m, public(&new));
+            let cert = certificate(&state, &g, &n, [&old, &new, &authority]);
+            let next = replay_decision(&state, &cert).unwrap();
+            let canonical = next.state_bytes().unwrap();
+            // Construct a correctly witness-signed outer event with invalid
+            // old-signer authorization. Even an externally pinned hash of
+            // this malformed event cannot bypass certificate validation.
+            let bad = certificate(&state, &g, &n, [&new, &new, &authority]);
+            let wire = event_wire(1, root, &canonical, &bad, &authority).unwrap();
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(j.slot(1))
+                .unwrap();
+            f.write_all(&wire).unwrap();
+            f.sync_all().unwrap();
+            assert!(j
+                .reconstruct(StatePin {
+                    sequence: 1,
+                    head: hash(&wire)
+                })
+                .is_err());
+        }
+        #[test]
+        fn replay_rejects_state_substitution_and_wrong_initial_root() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let authority = signer();
+            let g = prior_anchor(&original);
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+                initial: &state,
+            };
+            let cert = freeze_cert(&state, &g, &authority);
+            let wire =
+                event_wire(1, root, &state.state_bytes().unwrap(), &cert, &authority).unwrap();
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(j.slot(1))
+                .unwrap();
+            f.write_all(&wire).unwrap();
+            f.sync_all().unwrap();
+            assert!(j
+                .reconstruct(StatePin {
+                    sequence: 1,
+                    head: hash(&wire)
+                })
+                .is_err());
+            let other = TrustState::initial(g, public(&authority)).unwrap();
+            let mut wrong = other.clone();
+            wrong.genesis.head[0] ^= 1;
+            let r = Journal {
+                dir: &jd,
+                root,
+                public: public(&authority),
+                initial: &wrong,
+            };
+            assert!(r
+                .reconstruct(StatePin {
+                    sequence: 1,
+                    head: hash(&wire)
+                })
+                .is_err());
+        }
+        #[test]
+        fn certificate_replay_rejects_truncations_and_post_freeze_decisions() {
+            let (_, m, _, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let n = Checkpoint::retain(&m, public(&new));
+            let cert = certificate(&state, &g, &n, [&old, &new, &authority]);
+            for i in 0..cert.len() {
+                assert!(replay_decision(&state, &cert[..i]).is_err());
+            }
+            let freeze = freeze_cert(&state, &g, &authority);
+            let frozen = replay_decision(&state, &freeze).unwrap();
+            assert!(replay_decision(&frozen, &cert).is_err());
+            assert!(replay_decision(&frozen, &freeze).is_err());
         }
     }
 }
