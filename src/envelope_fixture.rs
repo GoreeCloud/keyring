@@ -1222,12 +1222,7 @@ mod persistence {
                 .verify(&signed[..WITNESS_BODY], &signed[WITNESS_BODY..])
                 .map_err(|_| ())
         }
-        fn read(
-            &self,
-            prior: &Anchor,
-            next: &Checkpoint,
-            expected_head: [u8; 32],
-        ) -> Result<Anchor, ()> {
+        fn read_slot(&self, next: &Checkpoint) -> Result<Vec<u8>, ()> {
             self.dir.check()?;
             let path = self.slot(next);
             let f = OpenOptions::new()
@@ -1263,8 +1258,20 @@ mod persistence {
             };
             if !same(&f.metadata().map_err(|_| ())?)
                 || !same(&fs::symlink_metadata(path).map_err(|_| ())?)
-                || hash(&signed) != expected_head
             {
+                return Err(());
+            }
+            self.dir.check()?;
+            Ok(signed)
+        }
+        fn read(
+            &self,
+            prior: &Anchor,
+            next: &Checkpoint,
+            expected_head: [u8; 32],
+        ) -> Result<Anchor, ()> {
+            let signed = self.read_slot(next)?;
+            if hash(&signed) != expected_head {
                 return Err(());
             }
             self.verify(prior, next, &signed)?;
@@ -1517,5 +1524,333 @@ mod persistence {
         assert!(w.read(&changed, &next, accepted.head).is_err());
         fs::remove_file(w.slot(&next)).unwrap();
         assert!(w.read(&prior, &next, accepted.head).is_err());
+    }
+
+    const MAX_CHAIN: u64 = 64;
+    fn same_anchor(a: &Anchor, b: &Anchor) -> bool {
+        let x = &a.checkpoint;
+        let y = &b.checkpoint;
+        a.head == b.head
+            && (x.tenant, x.collection, x.epoch, x.manifest_hash, x.signer)
+                == (y.tenant, y.collection, y.epoch, y.manifest_hash, y.signer)
+    }
+    impl Witness<'_> {
+        // Dedicated fixture directory, one collection, exact externally
+        // retained genesis and tip. Never infer a trusted tip from disk.
+        fn verify_chain(&self, genesis: &Anchor, tip: &Anchor) -> Result<Anchor, ()> {
+            let g = &genesis.checkpoint;
+            let t = &tip.checkpoint;
+            if g.tenant == 0
+                || g.collection == 0
+                || g.epoch == 0
+                || genesis.head == [0; 32]
+                || tip.head == [0; 32]
+                || (g.tenant, g.collection, g.signer) != (t.tenant, t.collection, t.signer)
+                || self.public == g.signer
+            {
+                return Err(());
+            }
+            let count = t.epoch.checked_sub(g.epoch).ok_or(())?;
+            if count > MAX_CHAIN {
+                return Err(());
+            }
+            let inventory = || -> Result<(), ()> {
+                self.dir.check()?;
+                let mut seen = std::collections::BTreeSet::new();
+                for entry in fs::read_dir(self.dir.anchored()).map_err(|_| ())? {
+                    if seen.len() >= count as usize {
+                        return Err(());
+                    }
+                    let name = entry
+                        .map_err(|_| ())?
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| ())?;
+                    let prefix = format!("checkpoint-{:016x}-{:016x}-", g.tenant, g.collection);
+                    let suffix = name
+                        .strip_prefix(&prefix)
+                        .and_then(|s| s.strip_suffix(".bin"))
+                        .ok_or(())?;
+                    if suffix.len() != 16 {
+                        return Err(());
+                    }
+                    let epoch = u64::from_str_radix(suffix, 16).map_err(|_| ())?;
+                    if format!("{epoch:016x}") != suffix
+                        || epoch <= g.epoch
+                        || epoch > t.epoch
+                        || !seen.insert(epoch)
+                    {
+                        return Err(());
+                    }
+                }
+                if seen.len() != count as usize {
+                    return Err(());
+                }
+                self.dir.check()
+            };
+            inventory()?;
+            let mut current = genesis.clone();
+            for _ in 0..count {
+                let mut next = current.checkpoint.clone();
+                next.epoch = next.epoch.checked_add(1).ok_or(())?;
+                // read_slot is bounded and checks file identity and mode.
+                let signed = self.read_slot(&next)?;
+                let offset = WITNESS_DOMAIN.len() + 3 * 8 + 32;
+                next.manifest_hash = signed[offset..offset + 32].try_into().map_err(|_| ())?;
+                self.verify(&current, &next, &signed)?;
+                current = Anchor {
+                    checkpoint: next,
+                    head: hash(&signed),
+                };
+            }
+            if !same_anchor(&current, tip) {
+                return Err(());
+            }
+            inventory()?;
+            Ok(current)
+        }
+        fn advance_chain(
+            &self,
+            genesis: &Anchor,
+            prior: &Anchor,
+            next: &Checkpoint,
+            signed: &[u8],
+            proof: &VerifiedRecovery<'_>,
+        ) -> Result<Anchor, ()> {
+            self.verify_chain(genesis, prior)?;
+            if next.epoch.checked_sub(genesis.checkpoint.epoch).ok_or(())? > MAX_CHAIN {
+                return Err(());
+            }
+            let tip = self.advance(prior, next, signed, proof)?;
+            self.verify_chain(genesis, &tip)
+        }
+    }
+    fn publish_chain_fixture(
+        w: &Witness<'_>,
+        genesis: &Anchor,
+        prior: &Anchor,
+        m: &Manifest,
+        payload: (&[u8; 32], &[Vec<u8>]),
+        signers: (&Ed25519KeyPair, &Ed25519KeyPair),
+        dest: &Directory,
+    ) -> Anchor {
+        let (s, authority) = signers;
+        let (raw, wires) = payload;
+        let next = Checkpoint::retain(m, s.public_key().as_ref().try_into().unwrap());
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        restore_wire(&next, &bytes, sig.as_ref(), raw, wires, dest).unwrap();
+        let proof = VerifiedRecovery {
+            manifest: &bytes,
+            signature: sig.as_ref(),
+            raw,
+            destination: dest,
+        };
+        w.advance_chain(
+            genesis,
+            prior,
+            &next,
+            &signed_transition(prior, &next, authority),
+            &proof,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn full_chain_reopens_and_stale_tip_is_denied() {
+        let (raw, m, wires, s, next) = manifest_fixture();
+        let authority = signer();
+        let genesis = prior_anchor(&next);
+        let ws = Sandbox::new();
+        let wd = ws.directory();
+        let public = authority.public_key().as_ref().try_into().unwrap();
+        let w = Witness { dir: &wd, public };
+        let a = Sandbox::new();
+        let b = Sandbox::new();
+        let first = publish_chain_fixture(
+            &w,
+            &genesis,
+            &genesis,
+            &m,
+            (&raw, &wires),
+            (&s, &authority),
+            &a.directory(),
+        );
+        let mut m2 = m.clone();
+        m2.epoch += 1;
+        let second = publish_chain_fixture(
+            &w,
+            &genesis,
+            &first,
+            &m2,
+            (&raw, &wires),
+            (&s, &authority),
+            &b.directory(),
+        );
+        let reopened = ws.directory();
+        let reader = Witness {
+            dir: &reopened,
+            public,
+        };
+        assert!(same_anchor(
+            &reader.verify_chain(&genesis, &second).unwrap(),
+            &second
+        ));
+        assert!(reader.verify_chain(&genesis, &first).is_err());
+        assert!(reader.verify_chain(&genesis, &genesis).is_err());
+        let third = Sandbox::new();
+        let c = third.directory();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        restore_wire(&next, &bytes, sig.as_ref(), &raw, &wires, &c).unwrap();
+        let proof = VerifiedRecovery {
+            manifest: &bytes,
+            signature: sig.as_ref(),
+            raw: &raw,
+            destination: &c,
+        };
+        assert!(w
+            .advance_chain(
+                &genesis,
+                &genesis,
+                &next,
+                &signed_transition(&genesis, &next, &authority),
+                &proof
+            )
+            .is_err());
+    }
+    #[test]
+    fn chain_rejects_missing_or_corrupt_intermediate_slot() {
+        let (raw, m, wires, s, next) = manifest_fixture();
+        let authority = signer();
+        let g = prior_anchor(&next);
+        let ws = Sandbox::new();
+        let wd = ws.directory();
+        let w = Witness {
+            dir: &wd,
+            public: authority.public_key().as_ref().try_into().unwrap(),
+        };
+        let a = Sandbox::new();
+        let b = Sandbox::new();
+        let first = publish_chain_fixture(
+            &w,
+            &g,
+            &g,
+            &m,
+            (&raw, &wires),
+            (&s, &authority),
+            &a.directory(),
+        );
+        let mut m2 = m.clone();
+        m2.epoch += 1;
+        let tip = publish_chain_fixture(
+            &w,
+            &g,
+            &first,
+            &m2,
+            (&raw, &wires),
+            (&s, &authority),
+            &b.directory(),
+        );
+        let slot = w.slot(&first.checkpoint);
+        let old = fs::read(&slot).unwrap();
+        fs::write(&slot, &old[..16]).unwrap();
+        assert!(w.verify_chain(&g, &tip).is_err());
+        fs::write(&slot, &old).unwrap();
+        assert!(w.verify_chain(&g, &tip).is_ok());
+        fs::remove_file(&slot).unwrap();
+        assert!(w.verify_chain(&g, &tip).is_err());
+    }
+    #[test]
+    fn chain_rejects_validly_signed_fork_and_unexpected_entries() {
+        let (raw, m, wires, s, next) = manifest_fixture();
+        let authority = signer();
+        let g = prior_anchor(&next);
+        let ws = Sandbox::new();
+        let wd = ws.directory();
+        let w = Witness {
+            dir: &wd,
+            public: authority.public_key().as_ref().try_into().unwrap(),
+        };
+        let a = Sandbox::new();
+        let tip = publish_chain_fixture(
+            &w,
+            &g,
+            &g,
+            &m,
+            (&raw, &wires),
+            (&s, &authority),
+            &a.directory(),
+        );
+        let mut other = next.clone();
+        other.manifest_hash[0] ^= 1;
+        let alternate = signed_transition(&g, &other, &authority);
+        let path = w.slot(&next);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, &alternate).unwrap();
+        assert!(w.verify_chain(&g, &tip).is_err());
+        fs::write(&path, &original).unwrap();
+        assert!(w.verify_chain(&g, &tip).is_ok());
+        fs::write(ws.0.join("unexpected"), b"fixture").unwrap();
+        assert!(w.verify_chain(&g, &tip).is_err());
+    }
+    #[test]
+    fn empty_chain_requires_exact_anchor_and_bounds() {
+        let (_, _, _, _, next) = manifest_fixture();
+        let authority = signer();
+        let g = prior_anchor(&next);
+        let ws = Sandbox::new();
+        let wd = ws.directory();
+        let w = Witness {
+            dir: &wd,
+            public: authority.public_key().as_ref().try_into().unwrap(),
+        };
+        assert!(w.verify_chain(&g, &g).is_ok());
+        let mut bad = g.clone();
+        bad.head[0] ^= 1;
+        assert!(w.verify_chain(&g, &bad).is_err());
+        bad = g.clone();
+        bad.checkpoint.epoch += MAX_CHAIN + 1;
+        assert!(w.verify_chain(&g, &bad).is_err());
+        bad = g.clone();
+        bad.checkpoint.epoch -= 1;
+        assert!(w.verify_chain(&g, &bad).is_err());
+        bad = g.clone();
+        bad.checkpoint.tenant += 1;
+        assert!(w.verify_chain(&g, &bad).is_err());
+    }
+    #[test]
+    fn concurrent_chain_advancement_has_one_winner() {
+        let (raw, m, wires, s, next) = manifest_fixture();
+        let authority = signer();
+        let g = prior_anchor(&next);
+        let ws = Sandbox::new();
+        let wd = ws.directory();
+        let w = Witness {
+            dir: &wd,
+            public: authority.public_key().as_ref().try_into().unwrap(),
+        };
+        let a = Sandbox::new();
+        let d = a.directory();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        restore_wire(&next, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+        let proof = VerifiedRecovery {
+            manifest: &bytes,
+            signature: sig.as_ref(),
+            raw: &raw,
+            destination: &d,
+        };
+        let signed = signed_transition(&g, &next, &authority);
+        let winners = std::thread::scope(|t| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| t.spawn(|| w.advance_chain(&g, &g, &next, &signed, &proof)))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap().ok())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(winners.len(), 1);
+        assert!(w.verify_chain(&g, &winners[0]).is_ok());
     }
 }
