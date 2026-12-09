@@ -1,0 +1,17 @@
+[package]
+name = "gc-keyring"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Synthetic key-operation eligibility model; not a credential service"
+
+[lib]
+name = "keyring_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gc-keyring"
+path = "src/main.rs"
+
+[dependencies]

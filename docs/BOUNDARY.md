@@ -1,0 +1,28 @@
+# Foundation boundary
+
+I distinguish eligibility simulation from authorization enforcement. The pure
+Rust model binds tenant, principal, key, provider, generation and operation;
+requires explicit grant, active key, exact provider assurance, supported
+operation, unrevoked grant, half-open validity interval and presence when
+required. Private-key export is denied even when a fixture advertises it.
+No implicit assurance ordering or provider substitution. No real time,
+identity, presence or device evidence exists. Repeated evaluation is possible;
+this is not a single-use ledger or replay defense. Future authenticated
+broker, independent grant consumption, durable state and qualified crypto
+must be reviewed separately.
+
+Vault Secure Environment draft PR 16 (2882c1204f27242da0aaeac7e98926660e05e23d)
+README and gc_env_provider.py inspected. It owns confined workload delivery,
+approval, single-use grants, receipts, destination checks and recovery.
+The provider only accepts public synthetic tokens; no real Vault adapter
+qualified. Keyring owns low-level handle metadata, hardware provider policy
+and eventual cryptographic operations. No AGPL source copied or linked;
+future integration is a scoped protocol after license and trust-boundary
+review. Vault main is not evidence of production delivery.
+
+Upstream discovery: TPM2-TSS d6aec0307642ad2ca6b28acb7e03515a96b6858d,
+ESAPI header blob 384f6c0facee11237bfb6f2637a4dcee4a56c2f7, BSD-2-Clause
+metadata; KeePassXC develop 2bc4c186808a877226d3ec5bc1ed247d0dccc70e,
+src/fdosecrets tree; TPM2-PKCS11 and KeePassXC GitHub license metadata
+NOASSERTION, exact license review pending. No third-party code imported.
+Reference discovery is not complete vulnerability or conformance review.
