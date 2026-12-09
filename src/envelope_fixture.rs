@@ -1853,4 +1853,381 @@ mod persistence {
         assert_eq!(winners.len(), 1);
         assert!(w.verify_chain(&g, &winners[0]).is_ok());
     }
+
+    // Explicit test-only lifecycle boundary. Rotation closes a verified chain
+    // segment and starts a new one. The caller must independently retain the
+    // complete returned state and certificate; never reconstruct from backup.
+    mod lifecycle {
+        use super::*;
+        const ROTATE_DOMAIN: &[u8] = b"goreecloud/keyring/manifest-signer-rotation/v1\0";
+        const FREEZE_DOMAIN: &[u8] = b"goreecloud/keyring/manifest-signer-freeze/v1\0";
+        const MAX_RETIRED: usize = 32;
+
+        #[derive(Clone)]
+        struct TrustState {
+            genesis: Anchor,
+            witness: [u8; 32],
+            retired: Vec<[u8; 32]>,
+            frozen: bool,
+        }
+        impl TrustState {
+            fn initial(genesis: Anchor, witness: [u8; 32]) -> Result<Self, ()> {
+                if witness == [0; 32]
+                    || genesis.checkpoint.signer == [0; 32]
+                    || witness == genesis.checkpoint.signer
+                    || genesis.head == [0; 32]
+                    || genesis.checkpoint.tenant == 0
+                    || genesis.checkpoint.collection == 0
+                    || genesis.checkpoint.epoch == 0
+                {
+                    return Err(());
+                }
+                Ok(Self {
+                    genesis,
+                    witness,
+                    retired: Vec::new(),
+                    frozen: false,
+                })
+            }
+            fn verify_active(&self, w: &Witness<'_>, tip: &Anchor) -> Result<(), ()> {
+                if self.frozen
+                    || w.public != self.witness
+                    || self.retired.contains(&tip.checkpoint.signer)
+                {
+                    return Err(());
+                }
+                w.verify_chain(&self.genesis, tip)?;
+                Ok(())
+            }
+            fn bound_state(&self, domain: &[u8], tip: &Anchor) -> Result<Vec<u8>, ()> {
+                if self.frozen
+                    || self.retired.len() > MAX_RETIRED
+                    || tip.checkpoint.signer != self.genesis.checkpoint.signer
+                    || self.retired.contains(&tip.checkpoint.signer)
+                {
+                    return Err(());
+                }
+                let mut out = domain.to_vec();
+                let c = &tip.checkpoint;
+                for n in [c.tenant, c.collection, c.epoch, self.retired.len() as u64] {
+                    out.extend_from_slice(&n.to_be_bytes());
+                }
+                for field in [
+                    tip.head,
+                    c.manifest_hash,
+                    c.signer,
+                    self.witness,
+                    self.genesis.head,
+                ] {
+                    out.extend_from_slice(&field);
+                }
+                for key in &self.retired {
+                    out.extend_from_slice(key);
+                }
+                Ok(out)
+            }
+            fn rotation_body(&self, tip: &Anchor, next: &Checkpoint) -> Result<Vec<u8>, ()> {
+                let old = &tip.checkpoint;
+                if self.retired.len() >= MAX_RETIRED
+                    || (old.tenant, old.collection) != (next.tenant, next.collection)
+                    || old.epoch.checked_add(1) != Some(next.epoch)
+                    || next.signer == old.signer
+                    || next.signer == self.witness
+                    || next.signer == [0; 32]
+                    || self.retired.contains(&next.signer)
+                {
+                    return Err(());
+                }
+                let mut body = self.bound_state(ROTATE_DOMAIN, tip)?;
+                body.extend_from_slice(&next.epoch.to_be_bytes());
+                body.extend_from_slice(&next.manifest_hash);
+                body.extend_from_slice(&next.signer);
+                Ok(body)
+            }
+            fn rotate(
+                &self,
+                w: &Witness<'_>,
+                tip: &Anchor,
+                next: &Checkpoint,
+                certificate: &[u8],
+                proof: &VerifiedRecovery<'_>,
+            ) -> Result<Self, ()> {
+                self.verify_active(w, tip)?;
+                let body = self.rotation_body(tip, next)?;
+                if certificate.len() != body.len() + 192 || certificate[..body.len()] != body {
+                    return Err(());
+                }
+                for (index, public) in [tip.checkpoint.signer, next.signer, self.witness]
+                    .iter()
+                    .enumerate()
+                {
+                    let offset = body.len() + index * 64;
+                    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
+                        .verify(&body, &certificate[offset..offset + 64])
+                        .map_err(|_| ())?;
+                }
+                if (w.dir.dev, w.dir.ino) == (proof.destination.dev, proof.destination.ino) {
+                    return Err(());
+                }
+                accept_restored(
+                    next,
+                    proof.manifest,
+                    proof.signature,
+                    proof.raw,
+                    proof.destination,
+                )?;
+                self.verify_active(w, tip)?;
+                let mut retired = self.retired.clone();
+                retired.push(tip.checkpoint.signer);
+                Ok(Self {
+                    genesis: Anchor {
+                        checkpoint: next.clone(),
+                        head: hash(certificate),
+                    },
+                    witness: self.witness,
+                    retired,
+                    frozen: false,
+                })
+            }
+            // A witness may deny further operations without cooperation from
+            // the possibly compromised manifest signer. It cannot install a
+            // replacement by this path. No unfreeze/re-enroll shortcut exists.
+            fn freeze(
+                &self,
+                w: &Witness<'_>,
+                tip: &Anchor,
+                certificate: &[u8],
+            ) -> Result<Self, ()> {
+                self.verify_active(w, tip)?;
+                let body = self.bound_state(FREEZE_DOMAIN, tip)?;
+                if certificate.len() != body.len() + 64 || certificate[..body.len()] != body {
+                    return Err(());
+                }
+                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, self.witness)
+                    .verify(&body, &certificate[body.len()..])
+                    .map_err(|_| ())?;
+                self.verify_active(w, tip)?;
+                let mut state = self.clone();
+                state.genesis = tip.clone();
+                state.frozen = true;
+                Ok(state)
+            }
+        }
+        fn certificate(
+            state: &TrustState,
+            tip: &Anchor,
+            next: &Checkpoint,
+            keys: [&Ed25519KeyPair; 3],
+        ) -> Vec<u8> {
+            let body = state.rotation_body(tip, next).unwrap();
+            let mut result = body.clone();
+            for key in keys {
+                result.extend_from_slice(key.sign(&body).as_ref());
+            }
+            result
+        }
+        fn public(key: &Ed25519KeyPair) -> [u8; 32] {
+            key.public_key().as_ref().try_into().unwrap()
+        }
+        #[test]
+        fn explicit_rotation_closes_chain_and_retires_old_signer() {
+            let (raw, m, wires, old, next) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&next);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let a = Sandbox::new();
+            let tip = publish_chain_fixture(
+                &w,
+                &g,
+                &g,
+                &m,
+                (&raw, &wires),
+                (&old, &authority),
+                &a.directory(),
+            );
+            let mut m2 = m.clone();
+            m2.epoch += 1;
+            let n = Checkpoint::retain(&m2, public(&new));
+            let bytes = m2.canonical().unwrap();
+            let sig = new.sign(&bytes);
+            let dest = Sandbox::new();
+            let d = dest.directory();
+            restore_wire(&n, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+            let proof = VerifiedRecovery {
+                manifest: &bytes,
+                signature: sig.as_ref(),
+                raw: &raw,
+                destination: &d,
+            };
+            let cert = certificate(&state, &tip, &n, [&old, &new, &authority]);
+            let rotated = state.rotate(&w, &tip, &n, &cert, &proof).unwrap();
+            assert_eq!(rotated.genesis.head, hash(&cert));
+            assert_eq!(rotated.retired, vec![public(&old)]);
+            let new_segment = Sandbox::new();
+            let nd = new_segment.directory();
+            let nw = Witness {
+                dir: &nd,
+                public: public(&authority),
+            };
+            assert!(rotated.verify_active(&nw, &rotated.genesis).is_ok());
+            assert!(rotated.verify_active(&w, &tip).is_err());
+            let mut m3 = m2.clone();
+            m3.epoch += 1;
+            let retired = Checkpoint::retain(&m3, public(&old));
+            assert!(rotated.rotation_body(&rotated.genesis, &retired).is_err());
+            let c = Sandbox::new();
+            let new_tip = publish_chain_fixture(
+                &nw,
+                &rotated.genesis,
+                &rotated.genesis,
+                &m3,
+                (&raw, &wires),
+                (&new, &authority),
+                &c.directory(),
+            );
+            assert!(rotated.verify_active(&nw, &new_tip).is_ok());
+        }
+        #[test]
+        fn rotation_requires_all_three_signatures_and_fresh_recovery() {
+            let (raw, m, wires, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let n = Checkpoint::retain(&m, public(&new));
+            let bytes = m.canonical().unwrap();
+            let sig = new.sign(&bytes);
+            let dest = Sandbox::new();
+            let d = dest.directory();
+            restore_wire(&n, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+            let proof = VerifiedRecovery {
+                manifest: &bytes,
+                signature: sig.as_ref(),
+                raw: &raw,
+                destination: &d,
+            };
+            let cert = certificate(&state, &g, &n, [&old, &new, &authority]);
+            for i in 0..cert.len() {
+                let mut bad = cert.clone();
+                bad[i] ^= 1;
+                assert!(state.rotate(&w, &g, &n, &bad, &proof).is_err());
+            }
+            for keys in [
+                [&new, &new, &authority],
+                [&old, &old, &authority],
+                [&old, &new, &old],
+            ] {
+                assert!(state
+                    .rotate(&w, &g, &n, &certificate(&state, &g, &n, keys), &proof)
+                    .is_err());
+            }
+            assert!(state
+                .rotate(&w, &g, &n, &cert[..cert.len() - 1], &proof)
+                .is_err());
+            fs::remove_file(dest.0.join(m.records[0].name())).unwrap();
+            assert!(state.rotate(&w, &g, &n, &cert, &proof).is_err());
+        }
+        #[test]
+        fn rejects_scope_epoch_role_and_retired_key_substitution() {
+            let (_, m, _, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let n = Checkpoint::retain(&m, public(&new));
+            for wrong in [public(&old), public(&authority), [0; 32]] {
+                let mut bad = n.clone();
+                bad.signer = wrong;
+                assert!(state.rotation_body(&g, &bad).is_err());
+            }
+            let mut bad = n.clone();
+            bad.tenant += 1;
+            assert!(state.rotation_body(&g, &bad).is_err());
+            bad = n.clone();
+            bad.collection += 1;
+            assert!(state.rotation_body(&g, &bad).is_err());
+            bad = n.clone();
+            bad.epoch += 1;
+            assert!(state.rotation_body(&g, &bad).is_err());
+            let mut retired = state.clone();
+            retired.retired.push(public(&new));
+            assert!(retired.rotation_body(&g, &n).is_err());
+            retired.retired = vec![[9; 32]; MAX_RETIRED];
+            assert!(retired.rotation_body(&g, &n).is_err());
+        }
+        #[test]
+        fn witness_freeze_denies_operations_without_enabling_replacement() {
+            let (_, m, _, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let body = state.bound_state(FREEZE_DOMAIN, &g).unwrap();
+            let mut bad = body.clone();
+            bad.extend_from_slice(old.sign(&body).as_ref());
+            assert!(state.freeze(&w, &g, &bad).is_err());
+            let mut cert = body.clone();
+            cert.extend_from_slice(authority.sign(&body).as_ref());
+            let frozen = state.freeze(&w, &g, &cert).unwrap();
+            assert!(frozen.verify_active(&w, &g).is_err());
+            assert!(frozen.freeze(&w, &g, &cert).is_err());
+            assert!(frozen
+                .rotation_body(&g, &Checkpoint::retain(&m, public(&new)))
+                .is_err());
+            assert!(state.verify_active(&w, &g).is_ok()); // prior state must be retired externally
+        }
+        #[test]
+        fn certificate_is_bound_to_retained_history_and_tip() {
+            let (raw, m, wires, old, original) = manifest_fixture();
+            let authority = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&authority),
+            };
+            let state = TrustState::initial(g.clone(), public(&authority)).unwrap();
+            let n = Checkpoint::retain(&m, public(&new));
+            let bytes = m.canonical().unwrap();
+            let sig = new.sign(&bytes);
+            let dest = Sandbox::new();
+            let d = dest.directory();
+            restore_wire(&n, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+            let proof = VerifiedRecovery {
+                manifest: &bytes,
+                signature: sig.as_ref(),
+                raw: &raw,
+                destination: &d,
+            };
+            let cert = certificate(&state, &g, &n, [&old, &new, &authority]);
+            let mut changed = state.clone();
+            changed.retired.push(public(&signer()));
+            assert!(changed.rotate(&w, &g, &n, &cert, &proof).is_err());
+            let mut changed_tip = g.clone();
+            changed_tip.head[0] ^= 1;
+            assert!(state.rotate(&w, &changed_tip, &n, &cert, &proof).is_err());
+            assert!(state.rotate(&w, &g, &n, &cert, &proof).is_ok());
+        }
+    }
 }
