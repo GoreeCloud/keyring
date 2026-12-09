@@ -577,4 +577,323 @@ mod persistence {
         assert_eq!(successes, 1);
         assert_eq!(d.load(&raw, pin).unwrap(), b"public fixture");
     }
+
+    // Signed canonical inventory, with an expected checkpoint supplied by a
+    // separate trusted fixture owner. No persistent authority is implied.
+    const MAX_RECORDS: usize = 32;
+    const MANIFEST_DOMAIN: &[u8] = b"goreecloud/keyring/recovery-manifest/v1\0";
+    #[derive(Clone)]
+    struct Manifest {
+        tenant: u64,
+        collection: u64,
+        epoch: u64,
+        records: Vec<Pin>,
+    }
+    impl Manifest {
+        fn canonical(&self) -> Result<Vec<u8>, ()> {
+            if self.tenant == 0
+                || self.collection == 0
+                || self.epoch == 0
+                || self.records.is_empty()
+                || self.records.len() > MAX_RECORDS
+            {
+                return Err(());
+            }
+            let mut bytes = MANIFEST_DOMAIN.to_vec();
+            for n in [
+                self.tenant,
+                self.collection,
+                self.epoch,
+                self.records.len() as u64,
+            ] {
+                bytes.extend_from_slice(&n.to_be_bytes());
+            }
+            let mut last = 0;
+            for p in &self.records {
+                let c = p.ctx;
+                // A collection owns one current revision per record ID.
+                if !c.scope.valid()
+                    || c.scope.tenant != self.tenant
+                    || c.record <= last
+                    || c.revision == 0
+                {
+                    return Err(());
+                }
+                last = c.record;
+                for n in [
+                    c.scope.tenant,
+                    c.scope.principal,
+                    c.scope.key,
+                    c.scope.provider,
+                    c.scope.generation,
+                    c.record,
+                    c.revision,
+                ] {
+                    bytes.extend_from_slice(&n.to_be_bytes());
+                }
+                bytes.extend_from_slice(&p.digest);
+            }
+            Ok(bytes)
+        }
+    }
+    #[derive(Clone)]
+    struct Checkpoint {
+        tenant: u64,
+        collection: u64,
+        epoch: u64,
+        manifest_hash: [u8; 32],
+        signer: [u8; 32],
+    }
+    impl Checkpoint {
+        fn retain(m: &Manifest, signer: [u8; 32]) -> Self {
+            Self {
+                tenant: m.tenant,
+                collection: m.collection,
+                epoch: m.epoch,
+                manifest_hash: digest::digest(&digest::SHA256, &m.canonical().unwrap())
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+                signer,
+            }
+        }
+        fn verify(&self, m: &Manifest, sig: &[u8]) -> Result<(), ()> {
+            if (m.tenant, m.collection, m.epoch) != (self.tenant, self.collection, self.epoch)
+                || sig.len() != 64
+            {
+                return Err(());
+            }
+            let bytes = m.canonical()?;
+            if digest::digest(&digest::SHA256, &bytes).as_ref() != self.manifest_hash {
+                return Err(());
+            }
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, self.signer)
+                .verify(&bytes, sig)
+                .map_err(|_| ())
+        }
+    }
+    // This verifier accepts only a bounded, exact ordered bundle, and checks
+    // all records before returning any plaintext or writing to a destination.
+    fn validate_bundle(
+        check: &Checkpoint,
+        m: &Manifest,
+        sig: &[u8],
+        raw: &[u8; 32],
+        bundle: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>, ()> {
+        check.verify(m, sig)?;
+        if bundle.len() != m.records.len() {
+            return Err(());
+        }
+        m.records
+            .iter()
+            .zip(bundle)
+            .map(|(p, wire)| p.validate(raw, wire))
+            .collect()
+    }
+    fn restore_bundle(
+        check: &Checkpoint,
+        m: &Manifest,
+        sig: &[u8],
+        raw: &[u8; 32],
+        bundle: &[Vec<u8>],
+        dest: &Directory,
+    ) -> Result<(), ()> {
+        validate_bundle(check, m, sig, raw, bundle)?;
+        dest.check()?;
+        // Only an empty, separately enrolled destination is acceptable. If
+        // a later write fails, preserve the partial destination for review;
+        // never claim an atomic transaction or silently resume it.
+        if fs::read_dir(dest.anchored())
+            .map_err(|_| ())?
+            .next()
+            .is_some()
+        {
+            return Err(());
+        }
+        for (p, wire) in m.records.iter().zip(bundle) {
+            dest.publish(raw, *p, wire)?;
+        }
+        dest.check()?;
+        let expected: std::collections::BTreeSet<_> = m.records.iter().map(|p| p.name()).collect();
+        let actual: std::collections::BTreeSet<_> = fs::read_dir(dest.anchored())
+            .map_err(|_| ())?
+            .map(|e| {
+                e.map_err(|_| ())
+                    .and_then(|v| v.file_name().into_string().map_err(|_| ()))
+            })
+            .collect::<Result<_, _>>()?;
+        if actual != expected {
+            return Err(());
+        }
+        let readback = m
+            .records
+            .iter()
+            .map(|p| dest.read_wire(*p))
+            .collect::<Result<Vec<_>, _>>()?;
+        validate_bundle(check, m, sig, raw, &readback)?;
+        Ok(())
+    }
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    fn signer() -> Ed25519KeyPair {
+        Ed25519KeyPair::from_pkcs8(
+            Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+                .unwrap()
+                .as_ref(),
+        )
+        .unwrap()
+    }
+    fn manifest_fixture() -> ([u8; 32], Manifest, Vec<Vec<u8>>, Ed25519KeyPair, Checkpoint) {
+        let raw = fixture_key();
+        let mut pins = Vec::new();
+        let mut wires = Vec::new();
+        for id in 1..=3 {
+            let c = Context {
+                record: id,
+                ..context()
+            };
+            let wire = record(&raw, c, &[id as u8; 32]);
+            pins.push(Pin::expected(c, &wire));
+            wires.push(wire);
+        }
+        let m = Manifest {
+            tenant: context().scope.tenant,
+            collection: 7,
+            epoch: 12,
+            records: pins,
+        };
+        let s = signer();
+        let check = Checkpoint::retain(&m, s.public_key().as_ref().try_into().unwrap());
+        (raw, m, wires, s, check)
+    }
+    #[test]
+    fn signed_collection_restores_exact_inventory() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let sig = s.sign(&m.canonical().unwrap());
+        let primary = Sandbox::new();
+        let restored = Sandbox::new();
+        restore_bundle(&check, &m, sig.as_ref(), &raw, &wires, &primary.directory()).unwrap();
+        let backup = m
+            .records
+            .iter()
+            .map(|p| primary.directory().read_wire(*p).unwrap())
+            .collect::<Vec<_>>();
+        restore_bundle(
+            &check,
+            &m,
+            sig.as_ref(),
+            &raw,
+            &backup,
+            &restored.directory(),
+        )
+        .unwrap();
+        assert_eq!(backup, wires);
+        for (i, p) in m.records.iter().enumerate() {
+            assert_eq!(
+                restored.directory().load(&raw, *p).unwrap(),
+                vec![(i + 1) as u8; 32]
+            );
+        }
+    }
+    #[test]
+    fn wrong_signer_and_modified_signature_denied() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        assert!(validate_bundle(&check, &m, signer().sign(&bytes).as_ref(), &raw, &wires).is_err());
+        let mut sig = s.sign(&bytes).as_ref().to_vec();
+        sig[0] ^= 1;
+        assert!(validate_bundle(&check, &m, &sig, &raw, &wires).is_err());
+    }
+    #[test]
+    fn old_valid_signature_and_same_epoch_equivocation_denied() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let mut old = m.clone();
+        old.epoch -= 1;
+        assert!(validate_bundle(
+            &check,
+            &old,
+            s.sign(&old.canonical().unwrap()).as_ref(),
+            &raw,
+            &wires
+        )
+        .is_err());
+        let mut alternate = m.clone();
+        alternate.records[0].digest[0] ^= 1;
+        assert!(validate_bundle(
+            &check,
+            &alternate,
+            s.sign(&alternate.canonical().unwrap()).as_ref(),
+            &raw,
+            &wires
+        )
+        .is_err());
+    }
+    #[test]
+    fn wrong_collection_and_tenant_denied() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let mut other = m.clone();
+        other.collection += 1;
+        assert!(validate_bundle(
+            &check,
+            &other,
+            s.sign(&other.canonical().unwrap()).as_ref(),
+            &raw,
+            &wires
+        )
+        .is_err());
+        other = m.clone();
+        other.tenant += 1;
+        assert!(other.canonical().is_err());
+    }
+    #[test]
+    fn noncanonical_inventory_denied() {
+        let (_, m, _, _, _) = manifest_fixture();
+        let mut bad = m.clone();
+        bad.records.swap(0, 1);
+        assert!(bad.canonical().is_err());
+        bad = m.clone();
+        bad.records[1] = bad.records[0];
+        assert!(bad.canonical().is_err());
+        bad = m.clone();
+        bad.records.clear();
+        assert!(bad.canonical().is_err());
+        bad = m.clone();
+        bad.records = vec![m.records[0]; MAX_RECORDS + 1];
+        assert!(bad.canonical().is_err());
+        bad = m.clone();
+        bad.records[0].ctx.revision = 0;
+        assert!(bad.canonical().is_err());
+    }
+    #[test]
+    fn missing_extra_and_swapped_records_denied() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let sig = s.sign(&m.canonical().unwrap());
+        assert!(validate_bundle(&check, &m, sig.as_ref(), &raw, &wires[..2]).is_err());
+        let mut bad = wires.clone();
+        bad.push(wires[0].clone());
+        assert!(validate_bundle(&check, &m, sig.as_ref(), &raw, &bad).is_err());
+        bad = wires.clone();
+        bad.swap(0, 1);
+        assert!(validate_bundle(&check, &m, sig.as_ref(), &raw, &bad).is_err());
+    }
+    #[test]
+    fn bad_last_record_never_writes_destination() {
+        let (raw, m, mut wires, s, check) = manifest_fixture();
+        let sig = s.sign(&m.canonical().unwrap());
+        let dest = Sandbox::new();
+        wires[2][0] ^= 1;
+        assert!(restore_bundle(&check, &m, sig.as_ref(), &raw, &wires, &dest.directory()).is_err());
+        assert_eq!(fs::read_dir(&dest.0).unwrap().count(), 0);
+    }
+    #[test]
+    fn nonempty_restore_target_preserved() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let sig = s.sign(&m.canonical().unwrap());
+        let dest = Sandbox::new();
+        let d = dest.directory();
+        d.publish(&raw, m.records[0], &wires[0]).unwrap();
+        assert!(restore_bundle(&check, &m, sig.as_ref(), &raw, &wires, &d).is_err());
+        assert_eq!(fs::read_dir(&dest.0).unwrap().count(), 1);
+        assert_eq!(d.read_wire(m.records[0]).unwrap(), wires[0]);
+    }
 }
