@@ -1,0 +1,403 @@
+//! Local synthetic one-use reservation model, not an authorization service.
+use crate::{evaluate, Assurance, Decision, FixtureRequest, Grant, KeyMetadata, Operation, Scope};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProviderObservation {
+    pub scope: Scope,
+    pub assurance: Assurance,
+    pub operations: &'static [Operation],
+    pub ready: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reservation {
+    ReservedFixtureOnly,
+    PolicyDenied(Decision),
+    InvalidGrantId,
+    ProviderUnavailable,
+    ProviderMismatch,
+    ProviderUnsupported,
+    AlreadySpent,
+    LedgerFailure,
+}
+
+/// A trusted test-only directory, with trusted ancestors and no hostile
+/// same-UID writer. The directory must already exist; never initialize or
+/// repair it automatically. Snapshot rollback and power-loss resistance are
+/// not established. Every existing marker, even partial, means spent.
+pub struct FixtureLedger {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+impl FixtureLedger {
+    pub fn open(path: &Path) -> Result<Self, Reservation> {
+        let meta = fs::symlink_metadata(path).map_err(|_| Reservation::LedgerFailure)?;
+        if !path.is_absolute() || !meta.is_dir() || meta.permissions().mode() & 0o7777 != 0o700 {
+            return Err(Reservation::LedgerFailure);
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    fn check(&self) -> Result<(), Reservation> {
+        let meta = fs::symlink_metadata(&self.path).map_err(|_| Reservation::LedgerFailure)?;
+        if !meta.is_dir()
+            || meta.permissions().mode() & 0o7777 != 0o700
+            || meta.dev() != self.dev
+            || meta.ino() != self.ino
+        {
+            return Err(Reservation::LedgerFailure);
+        }
+        Ok(())
+    }
+    fn consume(&self, id: u64) -> Reservation {
+        if self.check().is_err() {
+            return Reservation::LedgerFailure;
+        }
+        // An issuer must assign globally unique immutable IDs in this ledger.
+        // IDs are synthetic, not externally accepted or cryptographically bound.
+        let marker = self.path.join(format!("grant-{id:016x}.spent"));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(marker)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Reservation::AlreadySpent,
+            Err(_) => return Reservation::LedgerFailure,
+        };
+        // Never remove a marker or refund after uncertainty, even on failure.
+        if file.write_all(b"synthetic-reserved-v1\n").is_err()
+            || file.sync_all().is_err()
+            || self.check().is_err()
+            || File::open(&self.path).and_then(|d| d.sync_all()).is_err()
+            || self.check().is_err()
+        {
+            return Reservation::LedgerFailure;
+        }
+        Reservation::ReservedFixtureOnly
+    }
+
+    /// No actual crypto call follows this reservation. Every identity, ID,
+    /// capability, time and presence value comes from trusted synthetic fixtures.
+    pub fn reserve(
+        &self,
+        id: u64,
+        key: &KeyMetadata,
+        grant: Option<&Grant>,
+        request: FixtureRequest,
+        observation: Option<&ProviderObservation>,
+    ) -> Reservation {
+        let decision = evaluate(key, grant, request);
+        if decision != Decision::EligibleFixtureOnly {
+            return Reservation::PolicyDenied(decision);
+        }
+        if id == 0 {
+            return Reservation::InvalidGrantId;
+        }
+        let Some(provider) = observation else {
+            return Reservation::ProviderUnavailable;
+        };
+        if !provider.ready {
+            return Reservation::ProviderUnavailable;
+        }
+        if provider.scope != key.scope || provider.assurance != key.assurance {
+            return Reservation::ProviderMismatch;
+        }
+        if !provider.operations.contains(&request.operation) {
+            return Reservation::ProviderUnsupported;
+        }
+        self.consume(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::State;
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Sandbox(PathBuf);
+    impl Sandbox {
+        fn new() -> Self {
+            loop {
+                let p = std::env::temp_dir().join(format!(
+                    "gc-keyring-fixture-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::DirBuilder::new().mode(0o700).create(&p) {
+                    Ok(()) => return Self(p),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("fixture directory: {e}"),
+                }
+            }
+        }
+        fn ledger(&self) -> FixtureLedger {
+            FixtureLedger::open(&self.0).unwrap()
+        }
+    }
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn fixture() -> (KeyMetadata, Grant, FixtureRequest, ProviderObservation) {
+        let scope = Scope {
+            tenant: 1,
+            principal: 2,
+            key: 3,
+            provider: 4,
+            generation: 5,
+        };
+        (
+            KeyMetadata {
+                scope,
+                assurance: Assurance::Platform,
+                state: State::Active,
+                supported: &[Operation::Sign],
+            },
+            Grant {
+                scope,
+                operation: Operation::Sign,
+                required_assurance: Assurance::Platform,
+                valid_from: 10,
+                expires_at: 20,
+                requires_presence: true,
+                revoked: false,
+            },
+            FixtureRequest {
+                scope,
+                operation: Operation::Sign,
+                now: 15,
+                presence_fixture: true,
+            },
+            ProviderObservation {
+                scope,
+                assurance: Assurance::Platform,
+                operations: &[Operation::Sign],
+                ready: true,
+            },
+        )
+    }
+    #[test]
+    fn restart_does_not_refund() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        assert_eq!(
+            s.ledger().reserve(1, &k, Some(&g), r, Some(&p)),
+            Reservation::ReservedFixtureOnly
+        );
+        assert_eq!(
+            s.ledger().reserve(1, &k, Some(&g), r, Some(&p)),
+            Reservation::AlreadySpent
+        );
+        assert_eq!(
+            s.ledger().reserve(2, &k, Some(&g), r, Some(&p)),
+            Reservation::ReservedFixtureOnly
+        );
+    }
+    #[test]
+    fn partial_marker_denied() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        File::create(s.0.join("grant-0000000000000001.spent")).unwrap();
+        assert_eq!(
+            s.ledger().reserve(1, &k, Some(&g), r, Some(&p)),
+            Reservation::AlreadySpent
+        );
+    }
+    #[test]
+    fn symlink_marker_denied() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        symlink(
+            s.0.join("missing"),
+            s.0.join("grant-0000000000000001.spent"),
+        )
+        .unwrap();
+        assert_eq!(
+            s.ledger().reserve(1, &k, Some(&g), r, Some(&p)),
+            Reservation::AlreadySpent
+        );
+        assert!(!s.0.join("missing").exists());
+    }
+    #[test]
+    fn concurrent_reservation_only_one() {
+        let s = Sandbox::new();
+        let results = std::thread::scope(|t| {
+            let threads: Vec<_> = (0..12)
+                .map(|_| {
+                    t.spawn(|| {
+                        let (k, g, r, p) = fixture();
+                        s.ledger().reserve(1, &k, Some(&g), r, Some(&p))
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            results
+                .iter()
+                .filter(|x| **x == Reservation::ReservedFixtureOnly)
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|x| **x == Reservation::AlreadySpent)
+                .count(),
+            11
+        );
+    }
+    #[test]
+    fn revocation_and_expiry_deny_before_consumption() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        let l = s.ledger();
+        assert_eq!(
+            l.reserve(1, &k, Some(&Grant { revoked: true, ..g }), r, Some(&p)),
+            Reservation::PolicyDenied(Decision::RevokedGrant)
+        );
+        assert_eq!(
+            l.reserve(1, &k, Some(&g), FixtureRequest { now: 20, ..r }, Some(&p)),
+            Reservation::PolicyDenied(Decision::OutsideWindow)
+        );
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 0);
+    }
+    #[test]
+    fn provider_failure_and_substitution_never_consume() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        let l = s.ledger();
+        assert_eq!(
+            l.reserve(1, &k, Some(&g), r, None),
+            Reservation::ProviderUnavailable
+        );
+        assert_eq!(
+            l.reserve(
+                1,
+                &k,
+                Some(&g),
+                r,
+                Some(&ProviderObservation { ready: false, ..p })
+            ),
+            Reservation::ProviderUnavailable
+        );
+        assert_eq!(
+            l.reserve(
+                1,
+                &k,
+                Some(&g),
+                r,
+                Some(&ProviderObservation {
+                    assurance: Assurance::Software,
+                    ..p
+                })
+            ),
+            Reservation::ProviderMismatch
+        );
+        for scope in [
+            Scope {
+                provider: 9,
+                ..p.scope
+            },
+            Scope {
+                generation: 9,
+                ..p.scope
+            },
+            Scope {
+                tenant: 9,
+                ..p.scope
+            },
+            Scope {
+                principal: 9,
+                ..p.scope
+            },
+            Scope { key: 9, ..p.scope },
+        ] {
+            assert_eq!(
+                l.reserve(
+                    1,
+                    &k,
+                    Some(&g),
+                    r,
+                    Some(&ProviderObservation { scope, ..p })
+                ),
+                Reservation::ProviderMismatch
+            );
+        }
+        assert_eq!(
+            l.reserve(
+                1,
+                &k,
+                Some(&g),
+                r,
+                Some(&ProviderObservation {
+                    operations: &[],
+                    ..p
+                })
+            ),
+            Reservation::ProviderUnsupported
+        );
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 0);
+    }
+    #[test]
+    fn rejects_zero_grant_id() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        assert_eq!(
+            s.ledger().reserve(0, &k, Some(&g), r, Some(&p)),
+            Reservation::InvalidGrantId
+        );
+    }
+    #[test]
+    fn missing_directory_not_recreated() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        let l = s.ledger();
+        fs::remove_dir(&s.0).unwrap();
+        assert_eq!(
+            l.reserve(1, &k, Some(&g), r, Some(&p)),
+            Reservation::LedgerFailure
+        );
+        assert!(!s.0.exists());
+        assert!(FixtureLedger::open(&s.0).is_err());
+    }
+    #[test]
+    fn directory_replacement_denied_for_existing_handle() {
+        let s = Sandbox::new();
+        let (k, g, r, p) = fixture();
+        let l = s.ledger();
+        let moved = Sandbox::new();
+        let old = moved.0.join("old");
+        fs::rename(&s.0, &old).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&s.0).unwrap();
+        assert_eq!(
+            l.reserve(1, &k, Some(&g), r, Some(&p)),
+            Reservation::LedgerFailure
+        );
+    }
+    #[test]
+    fn unsafe_directory_modes_and_links_denied() {
+        let s = Sandbox::new();
+        let link = s.0.join("link");
+        symlink(&s.0, &link).unwrap();
+        assert!(FixtureLedger::open(&link).is_err());
+        fs::set_permissions(&s.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(FixtureLedger::open(&s.0).is_err());
+    }
+}

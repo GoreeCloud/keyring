@@ -1,6 +1,9 @@
 //! Metadata-only model. No cryptography, secret inputs, IPC or real authorization.
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+pub mod reservation;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Assurance {
     Unverified,

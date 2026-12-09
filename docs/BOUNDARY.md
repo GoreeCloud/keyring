@@ -26,3 +26,7 @@ metadata; KeePassXC develop 2bc4c186808a877226d3ec5bc1ed247d0dccc70e,
 src/fdosecrets tree; TPM2-PKCS11 and KeePassXC GitHub license metadata
 NOASSERTION, exact license review pending. No third-party code imported.
 Reference discovery is not complete vulnerability or conformance review.
+
+## Local reservation fixture
+
+The Unix fixture requires exact provider observation, active readiness and operation support before consuming a globally unique synthetic grant ID. A private pre-existing directory uses exclusive marker creation, file and directory synchronization; partial markers are spent, no refund/reset path. No actual operation follows reservation. Reopen and concurrent contention are tested; this does not establish power-loss, hostile same-UID, path-ancestor substitution, snapshot rollback, trusted issuer, cross-process identity, or real provider qualification. A missing or replaced ledger fails closed for the existing handle; a newly opened directory is not independent enrollment proof. No automatic directory creation, no CLI path or real secrets. Vault retains workload-delivery ledger ownership; this is a separate lower-level experimental operation reservation, not a competing production grant authority.
