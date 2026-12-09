@@ -236,3 +236,345 @@ fn invalid_context_cannot_seal() {
             .is_err());
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod persistence {
+    use super::*;
+    use ring::digest;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Linux x86_64 constants, checked against host headers/os module.
+    const O_NOFOLLOW: i32 = 131072;
+    const O_NONBLOCK: i32 = 2048;
+    const MAX_WIRE: usize = HEADER + MAX + TAG;
+    #[derive(Clone, Copy)]
+    struct Pin {
+        ctx: Context,
+        digest: [u8; 32],
+    }
+    impl Pin {
+        // The expected pin is held separately by the trusted test harness;
+        // never reconstruct it from a candidate backup or stored record.
+        fn expected(ctx: Context, wire: &[u8]) -> Self {
+            Self {
+                ctx,
+                digest: digest::digest(&digest::SHA256, wire)
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+            }
+        }
+        fn validate(self, raw: &[u8; 32], wire: &[u8]) -> Result<Vec<u8>, ()> {
+            if wire.len() > MAX_WIRE
+                || digest::digest(&digest::SHA256, wire).as_ref() != self.digest
+            {
+                return Err(());
+            }
+            open(raw, self.ctx, wire)
+        }
+        fn name(self) -> String {
+            let s = self.ctx.scope;
+            format!(
+                "r-{:016x}-{:016x}-{:016x}-{:016x}-{:016x}-{:016x}-{:016x}.bin",
+                s.tenant,
+                s.principal,
+                s.key,
+                s.provider,
+                s.generation,
+                self.ctx.record,
+                self.ctx.revision
+            )
+        }
+    }
+    struct Directory {
+        path: PathBuf,
+        fd: File,
+        dev: u64,
+        ino: u64,
+    }
+    impl Directory {
+        fn open(path: &Path, dev: u64, ino: u64) -> Result<Self, ()> {
+            if !path.is_absolute() {
+                return Err(());
+            }
+            let fd = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .open(path)
+                .map_err(|_| ())?;
+            let d = Self {
+                path: path.to_owned(),
+                fd,
+                dev,
+                ino,
+            };
+            d.check()?;
+            Ok(d)
+        }
+        fn anchored(&self) -> PathBuf {
+            PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+        }
+        fn check(&self) -> Result<(), ()> {
+            for m in [
+                self.fd.metadata(),
+                fs::symlink_metadata(&self.path),
+                fs::metadata(self.anchored()),
+            ] {
+                let m = m.map_err(|_| ())?;
+                if !m.is_dir()
+                    || m.mode() & 0o7777 != 0o700
+                    || m.dev() != self.dev
+                    || m.ino() != self.ino
+                {
+                    return Err(());
+                }
+            }
+            Ok(())
+        }
+        fn read_wire(&self, pin: Pin) -> Result<Vec<u8>, ()> {
+            self.check()?;
+            let path = self.anchored().join(pin.name());
+            let f = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .open(&path)
+                .map_err(|_| ())?;
+            let m = f.metadata().map_err(|_| ())?;
+            if !m.is_file()
+                || m.mode() & 0o7777 != 0o600
+                || m.nlink() != 1
+                || m.uid() != self.fd.metadata().map_err(|_| ())?.uid()
+                || m.len() < (HEADER + TAG + 1) as u64
+                || m.len() > MAX_WIRE as u64
+            {
+                return Err(());
+            }
+            let mut wire = Vec::new();
+            (&f).take((MAX_WIRE + 1) as u64)
+                .read_to_end(&mut wire)
+                .map_err(|_| ())?;
+            let after = f.metadata().map_err(|_| ())?;
+            let named = fs::symlink_metadata(path).map_err(|_| ())?;
+            let same = |x: &fs::Metadata| {
+                x.is_file()
+                    && x.mode() == m.mode()
+                    && x.uid() == m.uid()
+                    && x.nlink() == 1
+                    && x.dev() == m.dev()
+                    && x.ino() == m.ino()
+                    && x.len() == m.len()
+                    && x.mtime() == m.mtime()
+                    && x.mtime_nsec() == m.mtime_nsec()
+                    && x.ctime() == m.ctime()
+                    && x.ctime_nsec() == m.ctime_nsec()
+            };
+            if wire.len() as u64 != m.len() || !same(&after) || !same(&named) {
+                return Err(());
+            }
+            self.check()?;
+            Ok(wire)
+        }
+        fn load(&self, raw: &[u8; 32], pin: Pin) -> Result<Vec<u8>, ()> {
+            pin.validate(raw, &self.read_wire(pin)?)
+        }
+        fn publish(&self, raw: &[u8; 32], pin: Pin, wire: &[u8]) -> Result<(), ()> {
+            self.publish_after_stage(raw, pin, wire, || Ok(()))
+        }
+        fn publish_after_stage(
+            &self,
+            raw: &[u8; 32],
+            pin: Pin,
+            wire: &[u8],
+            after_stage: impl FnOnce() -> Result<(), ()>,
+        ) -> Result<(), ()> {
+            pin.validate(raw, wire)?;
+            self.check()?;
+            let dir = self.anchored();
+            let mut random = [0; 16];
+            SystemRandom::new().fill(&mut random).map_err(|_| ())?;
+            let stage = dir.join(format!(".stage-{:032x}", u128::from_be_bytes(random)));
+            let dest = dir.join(pin.name());
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&stage)
+                .map_err(|_| ())?;
+            f.write_all(wire).map_err(|_| ())?;
+            f.sync_all().map_err(|_| ())?;
+            after_stage()?;
+            self.check()?;
+            // Same-directory hard-link publication is atomic create-only.
+            // Failed/uncertain attempts leave staging evidence, never overwrite.
+            fs::hard_link(&stage, &dest).map_err(|_| ())?;
+            self.fd.sync_all().map_err(|_| ())?;
+            fs::remove_file(&stage).map_err(|_| ())?;
+            self.fd.sync_all().map_err(|_| ())?;
+            self.check()?;
+            let persisted = self.read_wire(pin)?;
+            pin.validate(raw, &persisted)?;
+            if persisted != wire {
+                return Err(());
+            }
+            Ok(())
+        }
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Sandbox(PathBuf, u64, u64);
+    impl Sandbox {
+        fn new() -> Self {
+            loop {
+                let p = std::env::temp_dir().join(format!(
+                    "gc-envelope-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::DirBuilder::new().mode(0o700).create(&p) {
+                    Ok(()) => {
+                        let m = fs::metadata(&p).unwrap();
+                        return Self(p, m.dev(), m.ino());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("fixture directory: {e}"),
+                }
+            }
+        }
+        fn directory(&self) -> Directory {
+            Directory::open(&self.0, self.1, self.2).unwrap()
+        }
+    }
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn fixture() -> ([u8; 32], Pin, Vec<u8>) {
+        let raw = fixture_key();
+        let c = context();
+        let wire = record(&raw, c, b"public fixture");
+        (raw, Pin::expected(c, &wire), wire)
+    }
+    #[test]
+    fn durable_reopen_and_verified_restore() {
+        let primary = Sandbox::new();
+        let restored = Sandbox::new();
+        let (raw, pin, wire) = fixture();
+        primary.directory().publish(&raw, pin, &wire).unwrap();
+        let backup = primary.directory().read_wire(pin).unwrap();
+        assert_eq!(backup, wire);
+        restored.directory().publish(&raw, pin, &backup).unwrap();
+        assert_eq!(
+            restored.directory().load(&raw, pin).unwrap(),
+            b"public fixture"
+        );
+        assert_eq!(restored.directory().read_wire(pin).unwrap(), wire);
+    }
+    #[test]
+    fn stale_revision_and_same_revision_substitution_denied() {
+        let s = Sandbox::new();
+        let (raw, pin, wire) = fixture();
+        let stale = Context {
+            revision: pin.ctx.revision - 1,
+            ..pin.ctx
+        };
+        let other_key = fixture_key();
+        let old = record(&other_key, stale, b"old fixture");
+        assert!(s.directory().publish(&other_key, pin, &old).is_err());
+        let other = record(&fixture_key(), pin.ctx, b"other fixture");
+        assert!(s.directory().publish(&raw, pin, &other).is_err());
+        s.directory().publish(&raw, pin, &wire).unwrap();
+        fs::write(s.0.join(pin.name()), old).unwrap();
+        assert!(s.directory().load(&raw, pin).is_err());
+    }
+    #[test]
+    fn duplicate_publication_never_replaces() {
+        let s = Sandbox::new();
+        let (raw, pin, wire) = fixture();
+        let d = s.directory();
+        d.publish(&raw, pin, &wire).unwrap();
+        assert!(d.publish(&raw, pin, &wire).is_err());
+        assert_eq!(d.read_wire(pin).unwrap(), wire);
+    }
+    #[test]
+    fn failed_staging_does_not_publish() {
+        let s = Sandbox::new();
+        let (raw, pin, wire) = fixture();
+        let d = s.directory();
+        assert!(d.publish_after_stage(&raw, pin, &wire, || Err(())).is_err());
+        assert!(!s.0.join(pin.name()).exists());
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 1);
+        assert!(d.load(&raw, pin).is_err());
+    }
+    #[test]
+    fn replacement_after_staging_denied() {
+        let s = Sandbox::new();
+        let moved = Sandbox::new();
+        let old = moved.0.join("old");
+        let (raw, pin, wire) = fixture();
+        let d = s.directory();
+        assert!(d
+            .publish_after_stage(&raw, pin, &wire, || {
+                fs::rename(&s.0, &old).unwrap();
+                fs::DirBuilder::new().mode(0o700).create(&s.0).unwrap();
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 0);
+        assert!(!old.join(pin.name()).exists());
+        assert!(Directory::open(&s.0, s.1, s.2).is_err());
+    }
+    #[test]
+    fn corrupted_truncated_and_oversized_backup_denied() {
+        let s = Sandbox::new();
+        let (raw, pin, wire) = fixture();
+        let d = s.directory();
+        let mut bad = wire.clone();
+        bad[0] ^= 1;
+        for b in [bad, wire[..wire.len() - 1].to_vec(), vec![0; MAX_WIRE + 1]] {
+            assert!(d.publish(&raw, pin, &b).is_err());
+        }
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 0);
+    }
+    #[test]
+    fn unsafe_record_links_and_modes_denied() {
+        let s = Sandbox::new();
+        let (raw, pin, wire) = fixture();
+        let d = s.directory();
+        let other = s.0.join("other");
+        fs::write(&other, &wire).unwrap();
+        let dest = s.0.join(pin.name());
+        symlink(&other, &dest).unwrap();
+        assert!(d.load(&raw, pin).is_err());
+        fs::remove_file(&dest).unwrap();
+        d.publish(&raw, pin, &wire).unwrap();
+        fs::hard_link(&dest, s.0.join("alias")).unwrap();
+        assert!(d.load(&raw, pin).is_err());
+        fs::remove_file(s.0.join("alias")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(d.load(&raw, pin).is_err());
+    }
+    #[test]
+    fn concurrent_create_only_publication() {
+        let s = Sandbox::new();
+        let (raw, pin, wire) = fixture();
+        let d = s.directory();
+        let successes = std::thread::scope(|t| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| t.spawn(|| d.publish(&raw, pin, &wire).is_ok()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|x| *x)
+                .count()
+        });
+        assert_eq!(successes, 1);
+        assert_eq!(d.load(&raw, pin).unwrap(), b"public fixture");
+    }
+}
