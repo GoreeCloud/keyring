@@ -42,3 +42,7 @@ retained device/inode pin; no automatic enrollment or replacement acceptance.
 Pins are not cryptographic identity or rollback protection; inode reuse,
 same-UID/ancestor attacks, persistent trust and power-loss remain unqualified.
 The raw reservation helper is private. No real operation or secret is accepted.
+
+## Linux pinned-directory reservation
+
+The filesystem fixture is now Linux-only. The ledger holds an open directory FD, validates its identity against the retained pin, named path and trusted procfs FD link, creates markers through that pinned FD path and synchronizes the held FD. Deterministic rename-after-preflight tests (ledger and parent) show no write to a replacement directory; original markers are spent and changed names deny success. Mode changes after preflight deny success without refund. This is not proof against hostile same-UID processes, arbitrary mount/procfs tampering, symlink/ancestor policy violations during initial enrollment, snapshot rollback or power loss. Independent trusted enrollment and a qualified broker remain prerequisites. No secrets or real operations.

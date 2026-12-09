@@ -2,6 +2,7 @@
 use crate::{evaluate, Assurance, Decision, FixtureRequest, Grant, KeyMetadata, Operation, Scope};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -67,6 +68,7 @@ pub struct FixtureLedger {
     path: PathBuf,
     dev: u64,
     ino: u64,
+    directory: File,
 }
 impl FixtureLedger {
     pub fn open(path: &Path, pin: LedgerPin) -> Result<Self, Reservation> {
@@ -79,30 +81,51 @@ impl FixtureLedger {
         {
             return Err(Reservation::LedgerFailure);
         }
-        Ok(Self {
+        // Pin the opened directory, not just its name. Recheck both identities
+        // before accepting the handle. A trusted Linux procfs is required.
+        let directory = File::open(path).map_err(|_| Reservation::LedgerFailure)?;
+        let ledger = Self {
             path: path.to_owned(),
             dev: meta.dev(),
             ino: meta.ino(),
-        })
+            directory,
+        };
+        ledger.check()?;
+        Ok(ledger)
+    }
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        meta.is_dir()
+            && meta.permissions().mode() & 0o7777 == 0o700
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+    }
+    fn anchored_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
     }
     fn check(&self) -> Result<(), Reservation> {
-        let meta = fs::symlink_metadata(&self.path).map_err(|_| Reservation::LedgerFailure)?;
-        if !meta.is_dir()
-            || meta.permissions().mode() & 0o7777 != 0o700
-            || meta.dev() != self.dev
-            || meta.ino() != self.ino
-        {
+        let named = fs::symlink_metadata(&self.path).map_err(|_| Reservation::LedgerFailure)?;
+        let opened = self
+            .directory
+            .metadata()
+            .map_err(|_| Reservation::LedgerFailure)?;
+        let anchored =
+            fs::metadata(self.anchored_path()).map_err(|_| Reservation::LedgerFailure)?;
+        if !self.matches(&named) || !self.matches(&opened) || !self.matches(&anchored) {
             return Err(Reservation::LedgerFailure);
         }
         Ok(())
     }
     fn consume(&self, id: u64) -> Reservation {
+        self.consume_after_check(id, || {})
+    }
+    fn consume_after_check(&self, id: u64, before_create: impl FnOnce()) -> Reservation {
         if self.check().is_err() {
             return Reservation::LedgerFailure;
         }
-        // An issuer must assign globally unique immutable IDs in this ledger.
-        // IDs are synthetic, not externally accepted or cryptographically bound.
-        let marker = self.path.join(format!("grant-{id:016x}.spent"));
+        before_create();
+        // Directory FD stays open. A rename after the preflight cannot redirect
+        // marker creation to a replacement at the original pathname.
+        let marker = self.anchored_path().join(format!("grant-{id:016x}.spent"));
         let mut file = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -113,11 +136,11 @@ impl FixtureLedger {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Reservation::AlreadySpent,
             Err(_) => return Reservation::LedgerFailure,
         };
-        // Never remove a marker or refund after uncertainty, even on failure.
+        // Burn a marker on uncertainty, sync the pinned FD rather than reopening
+        // the name, and reject a changed enrollment pathname.
         if file.write_all(b"synthetic-reserved-v1\n").is_err()
             || file.sync_all().is_err()
-            || self.check().is_err()
-            || File::open(&self.path).and_then(|d| d.sync_all()).is_err()
+            || self.directory.sync_all().is_err()
             || self.check().is_err()
         {
             return Reservation::LedgerFailure;
@@ -560,5 +583,64 @@ mod tests {
         fs::rename(&s.0, &old).unwrap();
         fs::DirBuilder::new().mode(0o700).create(&s.0).unwrap();
         assert!(FixtureLedger::open(&s.0, s.1).is_err());
+    }
+    #[test]
+    fn rename_during_reservation_cannot_redirect_marker() {
+        let s = Sandbox::new();
+        let moved = Sandbox::new();
+        let old = moved.0.join("old");
+        let l = s.ledger();
+        assert_eq!(
+            l.consume_after_check(77, || {
+                fs::rename(&s.0, &old).unwrap();
+                fs::DirBuilder::new().mode(0o700).create(&s.0).unwrap();
+            }),
+            Reservation::LedgerFailure
+        );
+        assert!(old.join("grant-000000000000004d.spent").is_file());
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 0);
+        assert_eq!(l.consume(78), Reservation::LedgerFailure);
+    }
+    #[test]
+    fn parent_rename_cannot_redirect_marker() {
+        let parent = Sandbox::new();
+        let moved = Sandbox::new();
+        let path = parent.0.join("ledger");
+        let old_parent = moved.0.join("old-parent");
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let m = fs::metadata(&path).unwrap();
+        let l = FixtureLedger::open(
+            &path,
+            LedgerPin {
+                device: m.dev(),
+                inode: m.ino(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            l.consume_after_check(11, || {
+                fs::rename(&parent.0, &old_parent).unwrap();
+                fs::DirBuilder::new().mode(0o700).create(&parent.0).unwrap();
+                fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            }),
+            Reservation::LedgerFailure
+        );
+        assert!(old_parent
+            .join("ledger/grant-000000000000000b.spent")
+            .is_file());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    }
+    #[test]
+    fn directory_permission_change_after_preflight_burns_without_success() {
+        let s = Sandbox::new();
+        let l = s.ledger();
+        assert_eq!(
+            l.consume_after_check(9, || {
+                fs::set_permissions(&s.0, fs::Permissions::from_mode(0o755)).unwrap();
+            }),
+            Reservation::LedgerFailure
+        );
+        fs::set_permissions(&s.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(l.consume(9), Reservation::AlreadySpent);
     }
 }
