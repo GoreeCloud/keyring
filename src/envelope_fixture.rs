@@ -896,4 +896,269 @@ mod persistence {
         assert_eq!(fs::read_dir(&dest.0).unwrap().count(), 1);
         assert_eq!(d.read_wire(m.records[0]).unwrap(), wires[0]);
     }
+
+    // Strict wire decoding. Bound lengths before allocation, reject any
+    // noncanonical encoding and leave signature/checkpoint checks separate.
+    const MANIFEST_FIELDS: usize = 4 * 8;
+    const PIN_BYTES: usize = 7 * 8 + 32;
+    const MAX_MANIFEST: usize = MANIFEST_DOMAIN.len() + MANIFEST_FIELDS + MAX_RECORDS * PIN_BYTES;
+    fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ()> {
+        if bytes.len() > MAX_MANIFEST {
+            return Err(());
+        }
+        let mut rest = bytes.strip_prefix(MANIFEST_DOMAIN).ok_or(())?;
+        fn take<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], ()> {
+            let (head, tail) = rest.split_at_checked(N).ok_or(())?;
+            *rest = tail;
+            head.try_into().map_err(|_| ())
+        }
+        fn number(rest: &mut &[u8]) -> Result<u64, ()> {
+            Ok(u64::from_be_bytes(take(rest)?))
+        }
+        let tenant = number(&mut rest)?;
+        let collection = number(&mut rest)?;
+        let epoch = number(&mut rest)?;
+        let count = usize::try_from(number(&mut rest)?).map_err(|_| ())?;
+        if !(1..=MAX_RECORDS).contains(&count) || rest.len() != count * PIN_BYTES {
+            return Err(());
+        }
+        let mut records = Vec::with_capacity(count);
+        for _ in 0..count {
+            let scope = Scope {
+                tenant: number(&mut rest)?,
+                principal: number(&mut rest)?,
+                key: number(&mut rest)?,
+                provider: number(&mut rest)?,
+                generation: number(&mut rest)?,
+            };
+            let ctx = Context {
+                scope,
+                record: number(&mut rest)?,
+                revision: number(&mut rest)?,
+            };
+            records.push(Pin {
+                ctx,
+                digest: take(&mut rest)?,
+            });
+        }
+        let manifest = Manifest {
+            tenant,
+            collection,
+            epoch,
+            records,
+        };
+        if !rest.is_empty() || manifest.canonical()? != bytes {
+            return Err(());
+        }
+        Ok(manifest)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct AcceptedFixture {
+        tenant: u64,
+        collection: u64,
+        epoch: u64,
+        manifest_hash: [u8; 32],
+        device: u64,
+        inode: u64,
+        record_count: usize,
+    }
+    // Revalidate the exact contents at the point of acceptance, rather than
+    // trusting a successful restore return, filename, or old receipt.
+    fn accept_restored(
+        check: &Checkpoint,
+        bytes: &[u8],
+        sig: &[u8],
+        raw: &[u8; 32],
+        dest: &Directory,
+    ) -> Result<AcceptedFixture, ()> {
+        let m = decode_manifest(bytes)?;
+        check.verify(&m, sig)?;
+        dest.check()?;
+        let expected: std::collections::BTreeSet<_> = m.records.iter().map(|p| p.name()).collect();
+        let inventory = || -> Result<std::collections::BTreeSet<String>, ()> {
+            let mut names = std::collections::BTreeSet::new();
+            for entry in fs::read_dir(dest.anchored()).map_err(|_| ())? {
+                // Refuse excess entries without collecting unbounded names.
+                if names.len() >= MAX_RECORDS {
+                    return Err(());
+                }
+                let name = entry
+                    .map_err(|_| ())?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| ())?;
+                if !expected.contains(&name) || !names.insert(name) {
+                    return Err(());
+                }
+            }
+            Ok(names)
+        };
+        if inventory()? != expected {
+            return Err(());
+        }
+        for p in &m.records {
+            dest.load(raw, *p)?;
+        }
+        if inventory()? != expected {
+            return Err(());
+        }
+        dest.check()?;
+        Ok(AcceptedFixture {
+            tenant: m.tenant,
+            collection: m.collection,
+            epoch: m.epoch,
+            manifest_hash: check.manifest_hash,
+            device: dest.dev,
+            inode: dest.ino,
+            record_count: m.records.len(),
+        })
+    }
+    fn restore_wire(
+        check: &Checkpoint,
+        bytes: &[u8],
+        sig: &[u8],
+        raw: &[u8; 32],
+        bundle: &[Vec<u8>],
+        dest: &Directory,
+    ) -> Result<AcceptedFixture, ()> {
+        let m = decode_manifest(bytes)?;
+        restore_bundle(check, &m, sig, raw, bundle, dest)?;
+        accept_restored(check, bytes, sig, raw, dest)
+    }
+
+    #[test]
+    fn canonical_wire_roundtrip_and_exact_acceptance() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        assert_eq!(decode_manifest(&bytes).unwrap().canonical().unwrap(), bytes);
+        let dest = Sandbox::new();
+        let receipt = restore_wire(
+            &check,
+            &bytes,
+            sig.as_ref(),
+            &raw,
+            &wires,
+            &dest.directory(),
+        )
+        .unwrap();
+        assert_eq!(receipt.record_count, 3);
+        assert_eq!(
+            receipt,
+            accept_restored(&check, &bytes, sig.as_ref(), &raw, &dest.directory()).unwrap()
+        );
+        assert_eq!((receipt.device, receipt.inode), (dest.1, dest.2));
+    }
+    #[test]
+    fn wire_rejects_every_truncation_and_trailing_bytes() {
+        let (_, m, _, _, _) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        for n in 0..bytes.len() {
+            assert!(decode_manifest(&bytes[..n]).is_err());
+        }
+        let mut extra = bytes;
+        extra.push(0);
+        assert!(decode_manifest(&extra).is_err());
+        assert!(decode_manifest(&vec![0; MAX_MANIFEST + 1]).is_err());
+    }
+    #[test]
+    fn wire_rejects_invalid_counts_and_domain() {
+        let (_, m, _, _, _) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let pos = MANIFEST_DOMAIN.len() + 24;
+        for count in [0u64, 33, u64::MAX, 1, 2, 4] {
+            let mut bad = bytes.clone();
+            bad[pos..pos + 8].copy_from_slice(&count.to_be_bytes());
+            assert!(decode_manifest(&bad).is_err());
+        }
+        let mut bad = bytes;
+        bad[0] ^= 1;
+        assert!(decode_manifest(&bad).is_err());
+    }
+    #[test]
+    fn wire_rejects_duplicate_unsorted_and_cross_tenant_fields() {
+        let (_, m, _, _, _) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let start = MANIFEST_DOMAIN.len() + MANIFEST_FIELDS;
+        let mut bad = bytes.clone();
+        bad[start + PIN_BYTES..start + PIN_BYTES * 2]
+            .copy_from_slice(&bytes[start..start + PIN_BYTES]);
+        assert!(decode_manifest(&bad).is_err());
+        bad = bytes.clone();
+        bad[start..start + PIN_BYTES]
+            .copy_from_slice(&bytes[start + PIN_BYTES..start + PIN_BYTES * 2]);
+        bad[start + PIN_BYTES..start + PIN_BYTES * 2]
+            .copy_from_slice(&bytes[start..start + PIN_BYTES]);
+        assert!(decode_manifest(&bad).is_err());
+        bad = bytes.clone();
+        bad[start..start + 8].copy_from_slice(&99u64.to_be_bytes());
+        assert!(decode_manifest(&bad).is_err());
+        bad = bytes;
+        bad[start + 48..start + 56].copy_from_slice(&0u64.to_be_bytes());
+        assert!(decode_manifest(&bad).is_err());
+    }
+    #[test]
+    fn every_wire_byte_modification_denied_by_checkpoint_or_decoder() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        let dest = Sandbox::new();
+        for i in 0..bytes.len() {
+            let mut bad = bytes.clone();
+            bad[i] ^= 1;
+            assert!(
+                restore_wire(&check, &bad, sig.as_ref(), &raw, &wires, &dest.directory()).is_err()
+            );
+        }
+        assert_eq!(fs::read_dir(&dest.0).unwrap().count(), 0);
+    }
+    #[test]
+    fn partial_or_extraneous_inventory_never_accepted() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        let dest = Sandbox::new();
+        let d = dest.directory();
+        d.publish(&raw, m.records[0], &wires[0]).unwrap();
+        assert!(accept_restored(&check, &bytes, sig.as_ref(), &raw, &d).is_err());
+        assert!(restore_wire(&check, &bytes, sig.as_ref(), &raw, &wires, &d).is_err());
+        let clean = Sandbox::new();
+        let c = clean.directory();
+        restore_wire(&check, &bytes, sig.as_ref(), &raw, &wires, &c).unwrap();
+        fs::write(clean.0.join(".stage-unresolved"), b"fixture").unwrap();
+        assert!(accept_restored(&check, &bytes, sig.as_ref(), &raw, &c).is_err());
+    }
+    #[test]
+    fn prior_receipt_does_not_authorize_changed_data_or_directory() {
+        let (raw, m, wires, s, check) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        let dest = Sandbox::new();
+        let d = dest.directory();
+        let _receipt = restore_wire(&check, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+        fs::write(dest.0.join(m.records[1].name()), b"corrupted fixture").unwrap();
+        assert!(accept_restored(&check, &bytes, sig.as_ref(), &raw, &d).is_err());
+        let moved = Sandbox::new();
+        fs::rename(&dest.0, moved.0.join("old")).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dest.0).unwrap();
+        assert!(accept_restored(&check, &bytes, sig.as_ref(), &raw, &d).is_err());
+    }
+    #[test]
+    fn maximum_canonical_inventory_roundtrips() {
+        let (_, mut m, _, _, _) = manifest_fixture();
+        let p = m.records[0];
+        m.records = (1..=MAX_RECORDS as u64)
+            .map(|id| Pin {
+                ctx: Context {
+                    record: id,
+                    ..p.ctx
+                },
+                ..p
+            })
+            .collect();
+        let bytes = m.canonical().unwrap();
+        assert_eq!(bytes.len(), MAX_MANIFEST);
+        assert_eq!(decode_manifest(&bytes).unwrap().canonical().unwrap(), bytes);
+    }
 }
