@@ -1161,4 +1161,361 @@ mod persistence {
         assert_eq!(bytes.len(), MAX_MANIFEST);
         assert_eq!(decode_manifest(&bytes).unwrap().canonical().unwrap(), bytes);
     }
+
+    // Test-only independent witness. The anchor must be retained outside the
+    // rollback domain of both this directory and the collection. The signer
+    // is a separate role from the manifest signer.
+    const WITNESS_DOMAIN: &[u8] = b"goreecloud/keyring/checkpoint-transition/v1\0";
+    const WITNESS_BODY: usize = WITNESS_DOMAIN.len() + 3 * 8 + 3 * 32;
+    const WITNESS_WIRE: usize = WITNESS_BODY + 64;
+
+    #[derive(Clone)]
+    struct Anchor {
+        checkpoint: Checkpoint,
+        head: [u8; 32],
+    }
+    fn hash(bytes: &[u8]) -> [u8; 32] {
+        digest::digest(&digest::SHA256, bytes)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    }
+    fn transition(prior: &Anchor, next: &Checkpoint) -> Result<Vec<u8>, ()> {
+        let old = &prior.checkpoint;
+        if next.tenant != old.tenant
+            || next.collection != old.collection
+            || old.epoch.checked_add(1) != Some(next.epoch)
+            || old.signer != next.signer
+            || prior.head == [0; 32]
+        {
+            return Err(());
+        }
+        let mut bytes = WITNESS_DOMAIN.to_vec();
+        for n in [next.tenant, next.collection, next.epoch] {
+            bytes.extend_from_slice(&n.to_be_bytes());
+        }
+        for b in [prior.head, next.manifest_hash, next.signer] {
+            bytes.extend_from_slice(&b);
+        }
+        Ok(bytes)
+    }
+    struct Witness<'a> {
+        dir: &'a Directory,
+        public: [u8; 32],
+    }
+    impl Witness<'_> {
+        fn slot(&self, check: &Checkpoint) -> PathBuf {
+            self.dir.anchored().join(format!(
+                "checkpoint-{:016x}-{:016x}-{:016x}.bin",
+                check.tenant, check.collection, check.epoch
+            ))
+        }
+        fn verify(&self, prior: &Anchor, next: &Checkpoint, signed: &[u8]) -> Result<(), ()> {
+            if self.public == next.signer || signed.len() != WITNESS_WIRE {
+                return Err(());
+            }
+            let expected = transition(prior, next)?;
+            if signed[..WITNESS_BODY] != expected {
+                return Err(());
+            }
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, self.public)
+                .verify(&signed[..WITNESS_BODY], &signed[WITNESS_BODY..])
+                .map_err(|_| ())
+        }
+        fn read(
+            &self,
+            prior: &Anchor,
+            next: &Checkpoint,
+            expected_head: [u8; 32],
+        ) -> Result<Anchor, ()> {
+            self.dir.check()?;
+            let path = self.slot(next);
+            let f = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .open(&path)
+                .map_err(|_| ())?;
+            let m = f.metadata().map_err(|_| ())?;
+            if !m.is_file()
+                || m.mode() & 0o7777 != 0o600
+                || m.nlink() != 1
+                || m.uid() != self.dir.fd.metadata().map_err(|_| ())?.uid()
+                || m.len() != WITNESS_WIRE as u64
+            {
+                return Err(());
+            }
+            let mut signed = Vec::new();
+            (&f).take((WITNESS_WIRE + 1) as u64)
+                .read_to_end(&mut signed)
+                .map_err(|_| ())?;
+            let same = |x: &fs::Metadata| {
+                x.is_file()
+                    && x.dev() == m.dev()
+                    && x.ino() == m.ino()
+                    && x.uid() == m.uid()
+                    && x.mode() == m.mode()
+                    && x.nlink() == 1
+                    && x.len() == m.len()
+                    && x.mtime() == m.mtime()
+                    && x.mtime_nsec() == m.mtime_nsec()
+                    && x.ctime() == m.ctime()
+                    && x.ctime_nsec() == m.ctime_nsec()
+            };
+            if !same(&f.metadata().map_err(|_| ())?)
+                || !same(&fs::symlink_metadata(path).map_err(|_| ())?)
+                || hash(&signed) != expected_head
+            {
+                return Err(());
+            }
+            self.verify(prior, next, &signed)?;
+            self.dir.check()?;
+            Ok(Anchor {
+                checkpoint: next.clone(),
+                head: expected_head,
+            })
+        }
+        // A marker is published only after current collection acceptance. A
+        // failed slot write is evidence requiring review, not a retry permit.
+        fn advance(
+            &self,
+            prior: &Anchor,
+            next: &Checkpoint,
+            signed: &[u8],
+            verified: &VerifiedRecovery<'_>,
+        ) -> Result<Anchor, ()> {
+            self.advance_with(prior, next, signed, verified, |f, b| {
+                f.write_all(b).map_err(|_| ())
+            })
+        }
+        fn advance_with(
+            &self,
+            prior: &Anchor,
+            next: &Checkpoint,
+            signed: &[u8],
+            verified: &VerifiedRecovery<'_>,
+            write: impl FnOnce(&mut File, &[u8]) -> Result<(), ()>,
+        ) -> Result<Anchor, ()> {
+            self.verify(prior, next, signed)?;
+            accept_restored(
+                next,
+                verified.manifest,
+                verified.signature,
+                verified.raw,
+                verified.destination,
+            )?;
+            self.dir.check()?;
+            if (self.dir.dev, self.dir.ino) == (verified.destination.dev, verified.destination.ino)
+            {
+                return Err(());
+            }
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.slot(next))
+                .map_err(|_| ())?;
+            write(&mut f, signed)?;
+            f.sync_all().map_err(|_| ())?;
+            self.dir.fd.sync_all().map_err(|_| ())?;
+            self.read(prior, next, hash(signed))
+        }
+    }
+    struct VerifiedRecovery<'a> {
+        manifest: &'a [u8],
+        signature: &'a [u8],
+        raw: &'a [u8; 32],
+        destination: &'a Directory,
+    }
+    fn signed_transition(prior: &Anchor, next: &Checkpoint, w: &Ed25519KeyPair) -> Vec<u8> {
+        let mut bytes = transition(prior, next).unwrap();
+        bytes.extend_from_slice(w.sign(&bytes).as_ref());
+        bytes
+    }
+    fn prior_anchor(next: &Checkpoint) -> Anchor {
+        let mut checkpoint = next.clone();
+        checkpoint.epoch -= 1;
+        checkpoint.manifest_hash = hash(b"previous public fixture manifest");
+        Anchor {
+            checkpoint,
+            head: hash(b"externally retained fixture genesis"),
+        }
+    }
+    #[test]
+    fn witnessed_transition_persists_and_reopens_with_expected_head() {
+        let (raw, m, wires, s, next) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        let prior = prior_anchor(&next);
+        let authority = signer();
+        let signed = signed_transition(&prior, &next, &authority);
+        let witness_dir = Sandbox::new();
+        let dest = Sandbox::new();
+        let d = dest.directory();
+        restore_wire(&next, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+        let wd = witness_dir.directory();
+        let public = authority.public_key().as_ref().try_into().unwrap();
+        let w = Witness { dir: &wd, public };
+        let proof = VerifiedRecovery {
+            manifest: &bytes,
+            signature: sig.as_ref(),
+            raw: &raw,
+            destination: &d,
+        };
+        let accepted = w.advance(&prior, &next, &signed, &proof).unwrap();
+        let reopened = witness_dir.directory();
+        let read = Witness {
+            dir: &reopened,
+            public,
+        }
+        .read(&prior, &next, accepted.head)
+        .unwrap();
+        assert_eq!(read.head, hash(&signed));
+        assert_eq!(read.checkpoint.epoch, next.epoch);
+        assert!(w.advance(&prior, &next, &signed, &proof).is_err());
+    }
+    #[test]
+    fn witness_rejects_wrong_authority_tamper_and_role_collision() {
+        let (_, _, _, s, next) = manifest_fixture();
+        let prior = prior_anchor(&next);
+        let authority = signer();
+        let dir = Sandbox::new();
+        let d = dir.directory();
+        let w = Witness {
+            dir: &d,
+            public: authority.public_key().as_ref().try_into().unwrap(),
+        };
+        let signed = signed_transition(&prior, &next, &authority);
+        let mut bad = signed.clone();
+        bad[WITNESS_BODY] ^= 1;
+        assert!(w.verify(&prior, &next, &bad).is_err());
+        assert!(w
+            .verify(&prior, &next, &signed_transition(&prior, &next, &signer()))
+            .is_err());
+        let collision = Witness {
+            dir: &d,
+            public: s.public_key().as_ref().try_into().unwrap(),
+        };
+        assert!(collision
+            .verify(&prior, &next, &signed_transition(&prior, &next, &s))
+            .is_err());
+        for n in 0..signed.len() {
+            assert!(w.verify(&prior, &next, &signed[..n]).is_err());
+        }
+    }
+    #[test]
+    fn transition_rejects_skips_rollbacks_and_scope_or_signer_changes() {
+        let (_, _, _, _, next) = manifest_fixture();
+        let prior = prior_anchor(&next);
+        for epoch in [prior.checkpoint.epoch, next.epoch + 1, 0] {
+            let mut n = next.clone();
+            n.epoch = epoch;
+            assert!(transition(&prior, &n).is_err());
+        }
+        let mut n = next.clone();
+        n.collection += 1;
+        assert!(transition(&prior, &n).is_err());
+        n = next.clone();
+        n.tenant += 1;
+        assert!(transition(&prior, &n).is_err());
+        n = next.clone();
+        n.signer[0] ^= 1;
+        assert!(transition(&prior, &n).is_err());
+        let mut p = prior.clone();
+        p.head = [0; 32];
+        assert!(transition(&p, &next).is_err());
+        p = prior;
+        p.checkpoint.epoch = u64::MAX;
+        assert!(transition(&p, &next).is_err());
+    }
+    #[test]
+    fn incomplete_recovery_cannot_advance_witness() {
+        let (raw, m, wires, s, next) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        let prior = prior_anchor(&next);
+        let authority = signer();
+        let signed = signed_transition(&prior, &next, &authority);
+        let witness_dir = Sandbox::new();
+        let dest = Sandbox::new();
+        let d = dest.directory();
+        d.publish(&raw, m.records[0], &wires[0]).unwrap();
+        let wd = witness_dir.directory();
+        let w = Witness {
+            dir: &wd,
+            public: authority.public_key().as_ref().try_into().unwrap(),
+        };
+        let proof = VerifiedRecovery {
+            manifest: &bytes,
+            signature: sig.as_ref(),
+            raw: &raw,
+            destination: &d,
+        };
+        assert!(w.advance(&prior, &next, &signed, &proof).is_err());
+        assert_eq!(fs::read_dir(&witness_dir.0).unwrap().count(), 0);
+    }
+    #[test]
+    fn interrupted_witness_slot_is_not_repaired_or_retried() {
+        let (raw, m, wires, s, next) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        let prior = prior_anchor(&next);
+        let authority = signer();
+        let signed = signed_transition(&prior, &next, &authority);
+        let witness_dir = Sandbox::new();
+        let dest = Sandbox::new();
+        let d = dest.directory();
+        restore_wire(&next, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+        let wd = witness_dir.directory();
+        let w = Witness {
+            dir: &wd,
+            public: authority.public_key().as_ref().try_into().unwrap(),
+        };
+        let proof = VerifiedRecovery {
+            manifest: &bytes,
+            signature: sig.as_ref(),
+            raw: &raw,
+            destination: &d,
+        };
+        assert!(w
+            .advance_with(&prior, &next, &signed, &proof, |f, b| {
+                f.write_all(&b[..16]).unwrap();
+                f.sync_all().unwrap();
+                Err(())
+            })
+            .is_err());
+        assert!(w.read(&prior, &next, hash(&signed)).is_err());
+        assert!(w.advance(&prior, &next, &signed, &proof).is_err());
+        assert_eq!(fs::metadata(w.slot(&next)).unwrap().len(), 16);
+    }
+    #[test]
+    fn wrong_expected_head_and_changed_previous_binding_denied() {
+        let (raw, m, wires, s, next) = manifest_fixture();
+        let bytes = m.canonical().unwrap();
+        let sig = s.sign(&bytes);
+        let prior = prior_anchor(&next);
+        let authority = signer();
+        let signed = signed_transition(&prior, &next, &authority);
+        let witness_dir = Sandbox::new();
+        let dest = Sandbox::new();
+        let d = dest.directory();
+        restore_wire(&next, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+        let wd = witness_dir.directory();
+        let w = Witness {
+            dir: &wd,
+            public: authority.public_key().as_ref().try_into().unwrap(),
+        };
+        let proof = VerifiedRecovery {
+            manifest: &bytes,
+            signature: sig.as_ref(),
+            raw: &raw,
+            destination: &d,
+        };
+        let accepted = w.advance(&prior, &next, &signed, &proof).unwrap();
+        assert!(w.read(&prior, &next, hash(b"stale head")).is_err());
+        let mut changed = prior.clone();
+        changed.head[0] ^= 1;
+        assert!(w.read(&changed, &next, accepted.head).is_err());
+        fs::remove_file(w.slot(&next)).unwrap();
+        assert!(w.read(&prior, &next, accepted.head).is_err());
+    }
 }
