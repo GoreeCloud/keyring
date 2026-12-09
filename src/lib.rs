@@ -1,6 +1,9 @@
 //! Metadata-only model. No cryptography, secret inputs, IPC or real authorization.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod envelope_fixture;
+
 #[cfg(target_os = "linux")]
 pub mod reservation;
 

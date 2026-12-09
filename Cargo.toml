@@ -15,3 +15,6 @@ name = "gc-keyring"
 path = "src/main.rs"
 
 [dependencies]
+
+[dev-dependencies]
+ring = "=0.17.14"
