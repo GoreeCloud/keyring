@@ -838,10 +838,10 @@ mod authority {
                 if !path.is_absolute() || root == [0; 32] || genesis == [0; 32] {
                     return Err(());
                 }
-                // Linux x86_64 only: O_NOFOLLOW | O_NONBLOCK.
+                // Linux x86_64: O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK.
                 let fd = OpenOptions::new()
                     .read(true)
-                    .custom_flags(131072 | 2048)
+                    .custom_flags(65536 | 131072 | 2048)
                     .open(path)
                     .map_err(|_| ())?;
                 let h = Self {
@@ -983,7 +983,7 @@ mod authority {
                 record: &'a [u8],
                 previous: [u8; 32],
             ) -> Result<&'a [u8], ()> {
-                if record.len() > MAX_RECORD {
+                if !(LINK.len() + 32 + HEADER + 128..=MAX_RECORD).contains(&record.len()) {
                     return Err(());
                 }
                 let (body, sig) = record
@@ -1233,6 +1233,161 @@ mod authority {
             assert_eq!(wins.len(), 1);
             assert!(h.reconstruct(wins[0]).is_ok());
             assert!(h.reconstruct(one).is_err());
+        }
+
+        #[test]
+        fn vault_generated_history_and_ticket_interop() {
+            fn hex(s: &str) -> Vec<u8> {
+                (0..s.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                    .collect()
+            }
+            let lines = include_str!("../tests/fixtures/history-issued.hex")
+                .lines()
+                .map(hex)
+                .collect::<Vec<_>>();
+            assert_eq!(lines.len(), 6);
+            let (t, k, r, p) = fixture();
+            let ticket_pin = Pin {
+                issuer: lines[0].as_slice().try_into().unwrap(),
+                epoch: t.epoch,
+                context: t.context,
+                wire_hash: hash(&lines[1]),
+            };
+            let root = lines[2].as_slice().try_into().unwrap();
+            let genesis = lines[3].as_slice().try_into().unwrap();
+            let dir = Sandbox::new();
+            let ledger = Sandbox::new();
+            let h = History::open(&dir.0, dir.1, root, genesis).unwrap();
+            let one = Head {
+                sequence: 1,
+                digest: hash(&lines[4]),
+            };
+            let two = Head {
+                sequence: 2,
+                digest: hash(&lines[5]),
+            };
+            let put = |n: u64, b: &[u8]| {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(h.slot(n))
+                    .unwrap();
+                f.write_all(b).unwrap();
+                f.sync_all().unwrap();
+            };
+            let reserve_at = |head| {
+                let (w, pin) = h.current(head, r.now)?;
+                reserve_current(
+                    Admission {
+                        status: &w,
+                        authority: pin,
+                        ticket: &lines[1],
+                        ticket_pin: &ticket_pin,
+                        observed: t.context,
+                    },
+                    &ledger.ledger(),
+                    &k,
+                    r,
+                    &p,
+                )
+            };
+            put(1, &lines[4]);
+            assert!(h.reconstruct(one).is_ok());
+            assert_eq!(reserve_at(one), Ok(Reservation::ReservedFixtureOnly));
+            assert_eq!(reserve_at(one), Ok(Reservation::AlreadySpent));
+            put(2, &lines[5]);
+            assert!(h.reconstruct(two).is_ok());
+            assert!(reserve_at(one).is_err());
+            assert!(reserve_at(two).is_err());
+            let clean = Sandbox::new();
+            let (w, pin) = h.current(two, r.now).unwrap();
+            assert!(reserve_current(
+                Admission {
+                    status: &w,
+                    authority: pin,
+                    ticket: &lines[1],
+                    ticket_pin: &ticket_pin,
+                    observed: t.context
+                },
+                &clean.ledger(),
+                &k,
+                r,
+                &p
+            )
+            .is_err());
+            assert_eq!(fs::read_dir(&clean.0).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn history_directory_replacement_and_symlink_rejected() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            let one = h.append(zero, &w, 15, &c.root).unwrap();
+            let replacement = Sandbox::new();
+            let displaced = dir.0.with_extension("displaced");
+            fs::rename(&dir.0, &displaced).unwrap();
+            std::os::unix::fs::symlink(&replacement.0, &dir.0).unwrap();
+            assert!(h.current(one, 15).is_err());
+            assert!(History::open(&dir.0, dir.1, h.root, h.genesis).is_err());
+            fs::remove_file(&dir.0).unwrap();
+            fs::rename(&displaced, &dir.0).unwrap();
+            assert!(h.current(one, 15).is_ok());
+        }
+
+        #[test]
+        fn history_rejects_valid_outer_signature_over_invalid_inner_status() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            let one = h.append(zero, &w, 15, &c.root).unwrap();
+            let mut next = c.status();
+            next.sequence = 2;
+            let (mut wire, _) = signed(&next, &c.root);
+            let last = wire.len() - 1;
+            wire[last] ^= 1;
+            let mut record = LINK.to_vec();
+            record.extend_from_slice(&one.digest);
+            record.extend_from_slice(&wire);
+            record.extend_from_slice(c.root.sign(&record).as_ref());
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(h.slot(2))
+                .unwrap();
+            f.write_all(&record).unwrap();
+            f.sync_all().unwrap();
+            let two = Head {
+                sequence: 2,
+                digest: hash(&record),
+            };
+            assert!(h.reconstruct(two).is_err());
+            assert!(h.reserve_at(two, &c).is_err());
+            c.empty();
+        }
+
+        #[test]
+        fn history_rejects_signed_oversize_and_truncated_links() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            let mut record = LINK.to_vec();
+            record.extend_from_slice(&zero.digest);
+            record.extend_from_slice(&w);
+            record.extend_from_slice(c.root.sign(&record).as_ref());
+            assert!(h.verify_link(&record, zero.digest).is_ok());
+            for n in 0..record.len() {
+                assert!(h.verify_link(&record[..n], zero.digest).is_err());
+            }
+            let mut oversized = LINK.to_vec();
+            oversized.extend_from_slice(&zero.digest);
+            oversized.extend_from_slice(&vec![0; MAX_STATUS + 1]);
+            oversized.extend_from_slice(c.root.sign(&oversized).as_ref());
+            assert!(h.verify_link(&oversized, zero.digest).is_err());
         }
     }
 }

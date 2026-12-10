@@ -2,9 +2,9 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.3 |
+| Internal document revision | rev.4 |
 | External document version | 0.1 (draft) |
-| Last edited | 2026-12-10T09:45:32+00:00 |
+| Last edited | 2026-12-10T09:54:50+00:00 |
 | Status | Synthetic qualification only |
 
 Vault owns workload approval, policy, destination-bound delivery and its existing grant ledger. Keyring owns device key handles, provider assurance and low-level operation reservation. This proposed handoff is not the Vault Secure Environment wire format and does not modify Vault. Review reference: Vault draft PR #16, 2882c1204f27242da0aaeac7e98926660e05e23d (provider, policy and single-use grant modules); separate Vault PR #27, e93e3e05f9eeb6218d32a6eeaa05641c59dbc497, concerns synthetic database reservation, not this ticket.
@@ -20,3 +20,7 @@ A separate root signing key authorizes exactly one issuer, epoch, tenant and aud
 ## Monotonic issuer-status history fixture
 
 Linux x86_64 test-only history stores root-signed link records in a separately pinned 0700 directory. Each record is domain goreecloud/trust/issuer-status-history/v1 plus NUL, preceding record SHA-256 (first record uses independently retained exact initial signed status SHA-256), exact complete v1 signed status, and 64-byte root signature over the preceding body. Consecutive sequences 1–64, exact inventory, pinned directory identity, bounded regular owner-matching 0600 single-link records, exclusive creation and synchronized readback. Replay authenticates each inner status and outer link, requires fixed issuer/epoch/tenant/audience, nondecreasing valid-from and cumulative revocation set; inactive is terminal within this enrollment. Historical expired/inactive snapshots can replay but cannot authorize current admission. Append requires next status fresh at modeled time. No automatic re-enrollment, compaction, removal of revocations, or repair. Current-state admission requires exact independently retained history head and original signed genesis hash. Older head rejected while newer slots remain; joint rollback of files and external pins remains possible. No lock across status and reservation, no live root or clock, no physical crash qualification, and Vault has not implemented history replay. Prior private component paths remain test-only. No actual key operations.
+
+## Permanent cross-product history regression
+
+The previously disposable public synthetic vector from Vault PR #30 at 696d0c3232c8eaebebffcadcc78d7577d8d0697a is retained in tests/fixtures/history-issued.hex (SHA-256 20f078039924f30a265b850b5a31dbd3dd8f4ee3b77d2257d47cf4e5ec2a7d5d). Six lines of hexadecimal public metadata: issuer public key, issued ticket, root public key, initial signed status hash, first signed history record and second signed history record revoking the ticket. Ephemeral test private keys are not retained. The existing Rust suite verifies history replay, one-use reservation, stale-head and revoked-ticket rejection without consumption on an unused ledger. The vector is fixed test evidence, not a live integration or a current trusted pin. Additional regressions reject directory substitution/symlink, an invalid inner signature inside a correctly signed outer link, truncated or oversized links. History open now requires a directory explicitly. No real credentials or provider operations.
