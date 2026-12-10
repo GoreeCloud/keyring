@@ -90,3 +90,7 @@ Distinct enrolled custodian Ed25519 key and pinned local directory retain bounde
 ## Coordinated lifecycle intent fixture
 
 An independently custodian-signed immutable intent binds the journal root, preceding custody receipt/head and exact predicted next signed journal event hash before any journal/custody publication. A distinct pinned intent directory is required. Current-state acceptance checks exact intent inventory, full journal and custody replay, and all matching intent/receipt signatures. Unresolved intent, missing intent, tampering or bypass through earlier private helpers denies coordinated acceptance. Freeze wins over rotation within the same submitted batch; invalid freeze does not fall back to rotation. No preemption of an admitted transaction, distributed locking, automatic repair, atomic cross-directory commit, physical independence or power-loss guarantee. Only synthetic test paths; earlier private helpers remain deliberately available for negative tests.
+
+## GoreeCloud Trust operation ticket
+
+See [proposed ticket contract](TRUST-OPERATION-TICKET.md). Test-only signed metadata handoff, exact independently retained issuer/epoch/ticket/context pin and existing Keyring one-use reservation. Vault remains the workload delivery owner; no live integration or raw secrets.

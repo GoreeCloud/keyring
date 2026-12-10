@@ -4,6 +4,9 @@
 #[cfg(test)]
 mod envelope_fixture;
 
+#[cfg(all(test, target_os = "linux"))]
+mod trust_fixture;
+
 #[cfg(target_os = "linux")]
 pub mod reservation;
 
