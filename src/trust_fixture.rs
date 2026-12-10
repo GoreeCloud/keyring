@@ -804,4 +804,435 @@ mod authority {
         assert_eq!(w.len(), MAX_STATUS);
         assert!(c.check(&w, p).is_ok());
     }
+    #[cfg(target_arch = "x86_64")]
+    mod history {
+        use super::*;
+        use std::fs::{File, OpenOptions};
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::Path;
+
+        const LINK: &[u8] = b"goreecloud/trust/issuer-status-history/v1\0";
+        const MAX_HISTORY: u64 = 64;
+        const MAX_RECORD: usize = LINK.len() + 32 + MAX_STATUS + 64;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Head {
+            sequence: u64,
+            digest: [u8; 32],
+        }
+        struct History {
+            path: PathBuf,
+            fd: File,
+            pin: LedgerPin,
+            root: [u8; 32],
+            genesis: [u8; 32],
+        }
+        impl History {
+            fn open(
+                path: &Path,
+                pin: LedgerPin,
+                root: [u8; 32],
+                genesis: [u8; 32],
+            ) -> Result<Self, ()> {
+                if !path.is_absolute() || root == [0; 32] || genesis == [0; 32] {
+                    return Err(());
+                }
+                // Linux x86_64 only: O_NOFOLLOW | O_NONBLOCK.
+                let fd = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(131072 | 2048)
+                    .open(path)
+                    .map_err(|_| ())?;
+                let h = Self {
+                    path: path.to_path_buf(),
+                    fd,
+                    pin,
+                    root,
+                    genesis,
+                };
+                h.check()?;
+                Ok(h)
+            }
+            fn anchored(&self) -> PathBuf {
+                PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+            }
+            fn check(&self) -> Result<(), ()> {
+                for m in [
+                    self.fd.metadata(),
+                    fs::symlink_metadata(&self.path),
+                    fs::metadata(self.anchored()),
+                ] {
+                    let m = m.map_err(|_| ())?;
+                    if !m.is_dir()
+                        || m.mode() & 0o7777 != 0o700
+                        || m.dev() != self.pin.device
+                        || m.ino() != self.pin.inode
+                    {
+                        return Err(());
+                    }
+                }
+                Ok(())
+            }
+            fn slot(&self, n: u64) -> PathBuf {
+                self.anchored().join(format!("status-{n:016x}.bin"))
+            }
+            fn inventory(&self, count: u64) -> Result<(), ()> {
+                if count > MAX_HISTORY {
+                    return Err(());
+                }
+                self.check()?;
+                let mut seen = std::collections::BTreeSet::new();
+                for e in fs::read_dir(self.anchored()).map_err(|_| ())? {
+                    if seen.len() >= count as usize {
+                        return Err(());
+                    }
+                    let n = e
+                        .map_err(|_| ())?
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| ())?;
+                    let hex = n
+                        .strip_prefix("status-")
+                        .and_then(|v| v.strip_suffix(".bin"))
+                        .ok_or(())?;
+                    let i = u64::from_str_radix(hex, 16).map_err(|_| ())?;
+                    if i == 0 || i > count || format!("{i:016x}") != hex || !seen.insert(i) {
+                        return Err(());
+                    }
+                }
+                if seen.len() != count as usize {
+                    return Err(());
+                }
+                self.check()
+            }
+            fn read(&self, n: u64) -> Result<Vec<u8>, ()> {
+                self.check()?;
+                let path = self.slot(n);
+                let f = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(131072 | 2048)
+                    .open(&path)
+                    .map_err(|_| ())?;
+                let m = f.metadata().map_err(|_| ())?;
+                if !m.is_file()
+                    || m.mode() & 0o7777 != 0o600
+                    || m.nlink() != 1
+                    || m.uid() != self.fd.metadata().map_err(|_| ())?.uid()
+                    || m.len() > MAX_RECORD as u64
+                {
+                    return Err(());
+                }
+                let mut b = Vec::new();
+                (&f).take((MAX_RECORD + 1) as u64)
+                    .read_to_end(&mut b)
+                    .map_err(|_| ())?;
+                let same = |x: &fs::Metadata| {
+                    x.is_file()
+                        && x.dev() == m.dev()
+                        && x.ino() == m.ino()
+                        && x.mode() == m.mode()
+                        && x.uid() == m.uid()
+                        && x.nlink() == 1
+                        && x.len() == m.len()
+                        && x.mtime() == m.mtime()
+                        && x.mtime_nsec() == m.mtime_nsec()
+                        && x.ctime() == m.ctime()
+                        && x.ctime_nsec() == m.ctime_nsec()
+                };
+                if b.len() as u64 != m.len()
+                    || !same(&f.metadata().map_err(|_| ())?)
+                    || !same(&fs::symlink_metadata(path).map_err(|_| ())?)
+                {
+                    return Err(());
+                }
+                self.check()?;
+                Ok(b)
+            }
+            fn decode_status(&self, wire: &[u8]) -> Result<Status, ()> {
+                if !(HEADER + 64..=MAX_STATUS).contains(&wire.len()) {
+                    return Err(());
+                }
+                let (body, sig) = wire.split_at(wire.len() - 64);
+                let s = Status::decode(body)?;
+                if s.issuer == self.root {
+                    return Err(());
+                }
+                signature::UnparsedPublicKey::new(&signature::ED25519, self.root)
+                    .verify(body, sig)
+                    .map_err(|_| ())?;
+                Ok(s)
+            }
+            fn transition(prior: &Status, next: &Status) -> Result<(), ()> {
+                if prior.sequence.checked_add(1) != Some(next.sequence)
+                    || (prior.epoch, prior.tenant, prior.issuer, prior.audience)
+                        != (next.epoch, next.tenant, next.issuer, next.audience)
+                    || next.start < prior.start
+                    || (!prior.active && next.active)
+                    || prior
+                        .revoked
+                        .iter()
+                        .any(|id| next.revoked.binary_search(id).is_err())
+                {
+                    return Err(());
+                }
+                Ok(())
+            }
+            fn verify_link<'a>(
+                &self,
+                record: &'a [u8],
+                previous: [u8; 32],
+            ) -> Result<&'a [u8], ()> {
+                if record.len() > MAX_RECORD {
+                    return Err(());
+                }
+                let (body, sig) = record
+                    .split_at_checked(record.len().checked_sub(64).ok_or(())?)
+                    .ok_or(())?;
+                let rest = body.strip_prefix(LINK).ok_or(())?;
+                let (prev, wire) = rest.split_at_checked(32).ok_or(())?;
+                if prev != previous {
+                    return Err(());
+                }
+                signature::UnparsedPublicKey::new(&signature::ED25519, self.root)
+                    .verify(body, sig)
+                    .map_err(|_| ())?;
+                Ok(wire)
+            }
+            fn reconstruct(&self, head: Head) -> Result<Option<(Status, Vec<u8>)>, ()> {
+                self.inventory(head.sequence)?;
+                let mut previous = self.genesis;
+                let mut current: Option<(Status, Vec<u8>)> = None;
+                for n in 1..=head.sequence {
+                    let record = self.read(n)?;
+                    let wire = self.verify_link(&record, previous)?;
+                    let s = self.decode_status(wire)?;
+                    if s.sequence != n {
+                        return Err(());
+                    }
+                    if let Some((prior, _)) = &current {
+                        Self::transition(prior, &s)?;
+                    } else if hash(wire) != self.genesis {
+                        return Err(());
+                    }
+                    current = Some((s, wire.to_vec()));
+                    previous = hash(&record);
+                }
+                if previous != head.digest {
+                    return Err(());
+                }
+                self.inventory(head.sequence)?;
+                Ok(current)
+            }
+            fn current(&self, head: Head, now: u64) -> Result<(Vec<u8>, StatusPin), ()> {
+                let (s, wire) = self.reconstruct(head)?.ok_or(())?;
+                let pin = StatusPin {
+                    root: self.root,
+                    sequence: s.sequence,
+                    digest: hash(&wire),
+                };
+                authenticate_status(&wire, pin, now)?;
+                Ok((wire, pin))
+            }
+            fn append(
+                &self,
+                head: Head,
+                wire: &[u8],
+                now: u64,
+                root: &Ed25519KeyPair,
+            ) -> Result<Head, ()> {
+                self.append_with(head, wire, now, root, |f, b| f.write_all(b).map_err(|_| ()))
+            }
+            fn append_with(
+                &self,
+                head: Head,
+                wire: &[u8],
+                now: u64,
+                root: &Ed25519KeyPair,
+                write: impl FnOnce(&mut File, &[u8]) -> Result<(), ()>,
+            ) -> Result<Head, ()> {
+                if root.public_key().as_ref() != self.root {
+                    return Err(());
+                }
+                let current = self.reconstruct(head)?;
+                let s = self.decode_status(wire)?;
+                if head.sequence.checked_add(1) != Some(s.sequence)
+                    || s.sequence > MAX_HISTORY
+                    || !(s.start <= now && now < s.end)
+                {
+                    return Err(());
+                }
+                if let Some((prior, _)) = current {
+                    Self::transition(&prior, &s)?;
+                } else if hash(wire) != self.genesis {
+                    return Err(());
+                }
+                let mut b = LINK.to_vec();
+                b.extend_from_slice(&head.digest);
+                b.extend_from_slice(wire);
+                b.extend_from_slice(root.sign(&b).as_ref());
+                self.reconstruct(head)?;
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(self.slot(s.sequence))
+                    .map_err(|_| ())?;
+                write(&mut f, &b)?;
+                f.sync_all().map_err(|_| ())?;
+                self.fd.sync_all().map_err(|_| ())?;
+                let next = Head {
+                    sequence: s.sequence,
+                    digest: hash(&b),
+                };
+                self.reconstruct(next)?;
+                Ok(next)
+            }
+            fn reserve_at(&self, head: Head, c: &Case) -> Result<Reservation, ()> {
+                if (self.pin.device, self.pin.inode) == (c.dir.1.device, c.dir.1.inode) {
+                    return Err(());
+                }
+                let (wire, pin) = self.current(head, c.r.now)?;
+                c.check(&wire, pin)
+            }
+        }
+        fn init(c: &Case, dir: &Sandbox) -> (History, Head, Vec<u8>) {
+            let (w, p) = signed(&c.status(), &c.root);
+            let h = History::open(&dir.0, dir.1, p.root, p.digest).unwrap();
+            (
+                h,
+                Head {
+                    sequence: 0,
+                    digest: p.digest,
+                },
+                w,
+            )
+        }
+        #[test]
+        fn history_reopens_and_denies_previous_pin_after_revocation() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            let one = h.append(zero, &w, 15, &c.root).unwrap();
+            let mut s = c.status();
+            s.sequence = 2;
+            s.revoked = vec![c.t.id];
+            let (w, _) = signed(&s, &c.root);
+            let two = h.append(one, &w, 15, &c.root).unwrap();
+            let reopened = History::open(&dir.0, dir.1, h.root, h.genesis).unwrap();
+            assert!(reopened.reserve_at(one, &c).is_err());
+            assert!(reopened.reserve_at(two, &c).is_err());
+            c.empty();
+            assert_eq!(
+                reopened.reconstruct(two).unwrap().unwrap().0.revoked,
+                vec![c.t.id]
+            );
+        }
+        #[test]
+        fn history_prevents_revocation_removal_and_reactivation() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            let one = h.append(zero, &w, 15, &c.root).unwrap();
+            let mut s = c.status();
+            s.sequence = 2;
+            s.revoked = vec![42];
+            s.active = false;
+            let (w, _) = signed(&s, &c.root);
+            let two = h.append(one, &w, 15, &c.root).unwrap();
+            s.sequence = 3;
+            s.active = true;
+            let (w, _) = signed(&s, &c.root);
+            assert!(h.append(two, &w, 15, &c.root).is_err());
+            s.active = false;
+            s.revoked.clear();
+            let (w, _) = signed(&s, &c.root);
+            assert!(h.append(two, &w, 15, &c.root).is_err());
+            assert!(h.current(two, 15).is_err());
+            assert!(h.reconstruct(two).is_ok());
+        }
+        #[test]
+        fn history_rejects_scope_skip_fork_and_time_regression() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            let one = h.append(zero, &w, 15, &c.root).unwrap();
+            let mut s = c.status();
+            s.sequence = 3;
+            let (w, _) = signed(&s, &c.root);
+            assert!(h.append(one, &w, 15, &c.root).is_err());
+            s.sequence = 2;
+            s.start = 9;
+            let (w, _) = signed(&s, &c.root);
+            assert!(h.append(one, &w, 15, &c.root).is_err());
+            s.start = 10;
+            s.epoch = 2;
+            let (w, _) = signed(&s, &c.root);
+            assert!(h.append(one, &w, 15, &c.root).is_err());
+            s.epoch = 1;
+            s.tenant = 2;
+            let (w, _) = signed(&s, &c.root);
+            assert!(h.append(one, &w, 15, &c.root).is_err());
+            s.tenant = c.t.grant.scope.tenant;
+            s.audience = [8; 32];
+            let (w, _) = signed(&s, &c.root);
+            assert!(h.append(one, &w, 15, &c.root).is_err());
+            assert!(h.current(one, 15).is_ok());
+            assert!(h.append(zero, &w, 15, &c.root).is_err());
+        }
+        #[test]
+        fn history_partial_write_and_wrong_authority_fail_closed() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            assert!(h.append(zero, &w, 15, &issuer()).is_err());
+            assert!(h
+                .append_with(zero, &w, 15, &c.root, |f, b| {
+                    f.write_all(&b[..16]).unwrap();
+                    f.sync_all().unwrap();
+                    Err(())
+                })
+                .is_err());
+            assert!(h.reconstruct(zero).is_err());
+            assert!(h.append(zero, &w, 15, &c.root).is_err());
+        }
+        #[test]
+        fn history_tampering_and_missing_slots_deny() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            let one = h.append(zero, &w, 15, &c.root).unwrap();
+            let mut b = fs::read(h.slot(1)).unwrap();
+            let n = b.len() - 1;
+            b[n] ^= 1;
+            fs::write(h.slot(1), b).unwrap();
+            assert!(h.current(one, 15).is_err());
+            fs::remove_file(h.slot(1)).unwrap();
+            assert!(h.current(one, 15).is_err());
+        }
+        #[test]
+        fn history_competing_publications_one_winner() {
+            let c = Case::new();
+            let dir = Sandbox::new();
+            let (h, zero, w) = init(&c, &dir);
+            let one = h.append(zero, &w, 15, &c.root).unwrap();
+            let mut a = c.status();
+            a.sequence = 2;
+            a.revoked = vec![42];
+            let (aw, _) = signed(&a, &c.root);
+            a.active = false;
+            let (bw, _) = signed(&a, &c.root);
+            let wins = std::thread::scope(|t| {
+                let x = t.spawn(|| h.append(one, &aw, 15, &c.root));
+                let y = t.spawn(|| h.append(one, &bw, 15, &c.root));
+                [x.join().unwrap(), y.join().unwrap()]
+            })
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+            assert_eq!(wins.len(), 1);
+            assert!(h.reconstruct(wins[0]).is_ok());
+            assert!(h.reconstruct(one).is_err());
+        }
+    }
 }

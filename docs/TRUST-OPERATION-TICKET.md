@@ -2,9 +2,9 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.2 |
+| Internal document revision | rev.3 |
 | External document version | 0.1 (draft) |
-| Last edited | 2026-12-10T05:03:09+00:00 |
+| Last edited | 2026-12-10T09:45:32+00:00 |
 | Status | Synthetic qualification only |
 
 Vault owns workload approval, policy, destination-bound delivery and its existing grant ledger. Keyring owns device key handles, provider assurance and low-level operation reservation. This proposed handoff is not the Vault Secure Environment wire format and does not modify Vault. Review reference: Vault draft PR #16, 2882c1204f27242da0aaeac7e98926660e05e23d (provider, policy and single-use grant modules); separate Vault PR #27, e93e3e05f9eeb6218d32a6eeaa05641c59dbc497, concerns synthetic database reservation, not this ticket.
@@ -16,3 +16,7 @@ The checked-in public vector was created using the existing local Python cryptog
 ## Issuer enrollment and revocation snapshot fixture
 
 A separate root signing key authorizes exactly one issuer, epoch, tenant and audience in a bounded signed status snapshot. The independent expected pin supplies root public key, exact sequence and SHA-256 of complete signed status; never accept a snapshot chosen solely by the ticket issuer. Canonical body: ASCII goreecloud/trust/issuer-status/v1 plus NUL, five u64 big-endian fields (sequence, epoch, tenant, valid-from, expires-at), issuer public key (32), audience (32), active byte (0/1), u64 revoked ID count, strictly increasing nonzero u64 revoked IDs (0–64), followed by Ed25519 signature (64). Freshness interval half-open, at most 60 modeled seconds. The root must be distinct from the issuer. The gated reservation path requires valid current status, exact ticket pin, matching issuer/epoch/tenant/audience, and grant ID absent from revocation list before existing policy and provider checks. No automatic re-enrollment, fallback or status discovery. A revoked status or stale/forked snapshot relative to retained pin is denied; previous pins remain usable if supplied and fresh. Root key, expected status pin, trusted clock, distribution, monotonic update and durable rollback protection are not operationally implemented. No live issuer or provider, no Vault changes, and earlier private test helpers are not runtime enforcement. The 64-ID cap is a fixture bound, not a production pruning policy.
+
+## Monotonic issuer-status history fixture
+
+Linux x86_64 test-only history stores root-signed link records in a separately pinned 0700 directory. Each record is domain goreecloud/trust/issuer-status-history/v1 plus NUL, preceding record SHA-256 (first record uses independently retained exact initial signed status SHA-256), exact complete v1 signed status, and 64-byte root signature over the preceding body. Consecutive sequences 1–64, exact inventory, pinned directory identity, bounded regular owner-matching 0600 single-link records, exclusive creation and synchronized readback. Replay authenticates each inner status and outer link, requires fixed issuer/epoch/tenant/audience, nondecreasing valid-from and cumulative revocation set; inactive is terminal within this enrollment. Historical expired/inactive snapshots can replay but cannot authorize current admission. Append requires next status fresh at modeled time. No automatic re-enrollment, compaction, removal of revocations, or repair. Current-state admission requires exact independently retained history head and original signed genesis hash. Older head rejected while newer slots remain; joint rollback of files and external pins remains possible. No lock across status and reservation, no live root or clock, no physical crash qualification, and Vault has not implemented history replay. Prior private component paths remain test-only. No actual key operations.
