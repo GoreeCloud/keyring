@@ -2,9 +2,9 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.4 |
+| Internal document revision | rev.5 |
 | External document version | 0.1 (draft) |
-| Last edited | 2026-12-10T09:54:50+00:00 |
+| Last edited | 2026-12-10T09:58:51+00:00 |
 | Status | Synthetic qualification only |
 
 Vault owns workload approval, policy, destination-bound delivery and its existing grant ledger. Keyring owns device key handles, provider assurance and low-level operation reservation. This proposed handoff is not the Vault Secure Environment wire format and does not modify Vault. Review reference: Vault draft PR #16, 2882c1204f27242da0aaeac7e98926660e05e23d (provider, policy and single-use grant modules); separate Vault PR #27, e93e3e05f9eeb6218d32a6eeaa05641c59dbc497, concerns synthetic database reservation, not this ticket.
@@ -24,3 +24,7 @@ Linux x86_64 test-only history stores root-signed link records in a separately p
 ## Permanent cross-product history regression
 
 The previously disposable public synthetic vector from Vault PR #30 at 696d0c3232c8eaebebffcadcc78d7577d8d0697a is retained in tests/fixtures/history-issued.hex (SHA-256 20f078039924f30a265b850b5a31dbd3dd8f4ee3b77d2257d47cf4e5ec2a7d5d). Six lines of hexadecimal public metadata: issuer public key, issued ticket, root public key, initial signed status hash, first signed history record and second signed history record revoking the ticket. Ephemeral test private keys are not retained. The existing Rust suite verifies history replay, one-use reservation, stale-head and revoked-ticket rejection without consumption on an unused ledger. The vector is fixed test evidence, not a live integration or a current trusted pin. Additional regressions reject directory substitution/symlink, an invalid inner signature inside a correctly signed outer link, truncated or oversized links. History open now requires a directory explicitly. No real credentials or provider operations.
+
+## Independently signed issuer-status custody fixture
+
+A distinct custodian Ed25519 key authenticates each consecutive root-signed status-history head. The receipt body is ASCII goreecloud/trust/issuer-status-custody/v1 plus NUL, sequence u64 big-endian, root public key, initial signed status hash, prior receipt hash, prior history head hash, next history head hash (each 32 bytes); append a 64-byte custodian signature. Genesis receipt hash is SHA-256 of that domain plus root public key, genesis hash and custodian public key. A separate pinned private directory reuses the bounded status slot file primitives; its records use the disjoint receipt wire domain. Full history replay and all corresponding receipt hashes/signatures must authenticate against an independently retained exact expected head/receipt pin. Custodian must differ from root and enrolled issuer. Receipt publication is exclusive, synchronized, and verifies the exact prior prefix and new history; inactive or expired snapshots may be witnessed but cannot authorize admission. Missing, lagging, forked, partial or tampered receipts deny custody-aware reservation. No live deployment, independent physical key custody, durable external receipt pin, cross-directory transaction or admission/update lock, real clock or protection against joint rollback. Existing private fixture paths remain available for component tests; Vault has no matching receipt consumer yet. No actual operation execution.
