@@ -1744,6 +1744,376 @@ mod authority {
                 assert!(custody.publish(&fork, second, f3, &owner).is_err());
                 c.empty();
             }
+
+            mod coordination {
+                use super::*;
+                const INTENT: &[u8] = b"goreecloud/trust/issuer-status-intent/v1\0";
+                const INTENT_BODY: usize = INTENT.len() + 8 + 5 * 32;
+                const INTENT_WIRE: usize = INTENT_BODY + 64;
+                struct Coordinator<'a> {
+                    store: &'a History,
+                }
+                impl Coordinator<'_> {
+                    fn separate(&self, h: &History, c: &Custodian<'_>) -> Result<(), ()> {
+                        c.separate(h)?;
+                        let id = (self.store.pin.device, self.store.pin.inode);
+                        if self.store.root != h.root
+                            || self.store.genesis != h.genesis
+                            || [
+                                (h.pin.device, h.pin.inode),
+                                (c.store.pin.device, c.store.pin.inode),
+                            ]
+                            .contains(&id)
+                        {
+                            return Err(());
+                        }
+                        self.store.check()
+                    }
+                    fn body(
+                        c: &Custodian<'_>,
+                        prior: ReceiptPin,
+                        next: Head,
+                    ) -> Result<Vec<u8>, ()> {
+                        c.body(prior, next)?;
+                        let mut b = INTENT.to_vec();
+                        b.extend_from_slice(&next.sequence.to_be_bytes());
+                        for x in [
+                            c.store.root,
+                            c.store.genesis,
+                            prior.receipt,
+                            prior.head.digest,
+                            next.digest,
+                        ] {
+                            b.extend_from_slice(&x);
+                        }
+                        Ok(b)
+                    }
+                    fn verify_intent(
+                        &self,
+                        c: &Custodian<'_>,
+                        prior: ReceiptPin,
+                        next: Head,
+                    ) -> Result<[u8; 32], ()> {
+                        let wire = self.store.read(next.sequence)?;
+                        let body = Self::body(c, prior, next)?;
+                        if wire.len() != INTENT_WIRE || wire[..INTENT_BODY] != body {
+                            return Err(());
+                        }
+                        signature::UnparsedPublicKey::new(&signature::ED25519, c.public)
+                            .verify(&body, &wire[INTENT_BODY..])
+                            .map_err(|_| ())?;
+                        Ok(hash(&wire))
+                    }
+                    fn prefix(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        expected: ReceiptPin,
+                    ) -> Result<(), ()> {
+                        let mut prior = c.genesis()?;
+                        for sequence in 1..=expected.head.sequence {
+                            let next = Head {
+                                sequence,
+                                digest: hash(&h.read(sequence)?),
+                            };
+                            self.verify_intent(c, prior, next)?;
+                            let receipt = c.store.read(sequence)?;
+                            let body = c.body(prior, next)?;
+                            if receipt.len() != WIRE || receipt[..BODY] != body {
+                                return Err(());
+                            }
+                            signature::UnparsedPublicKey::new(&signature::ED25519, c.public)
+                                .verify(&body, &receipt[BODY..])
+                                .map_err(|_| ())?;
+                            prior = ReceiptPin {
+                                head: next,
+                                receipt: hash(&receipt),
+                            };
+                        }
+                        if prior != expected {
+                            return Err(());
+                        }
+                        Ok(())
+                    }
+                    fn verify(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        expected: ReceiptPin,
+                    ) -> Result<(), ()> {
+                        self.separate(h, c)?;
+                        self.store.inventory(expected.head.sequence)?;
+                        c.verify(h, expected)?;
+                        self.prefix(h, c, expected)?;
+                        c.verify(h, expected)?;
+                        self.store.inventory(expected.head.sequence)
+                    }
+                    fn reserve(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        expected: ReceiptPin,
+                        case: &Case,
+                    ) -> Result<Reservation, ()> {
+                        if (self.store.pin.device, self.store.pin.inode)
+                            == (case.dir.1.device, case.dir.1.inode)
+                        {
+                            return Err(());
+                        }
+                        self.verify(h, c, expected)?;
+                        c.reserve(h, expected, case)
+                    }
+                    fn publish(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        prior: ReceiptPin,
+                        wire: &[u8],
+                        now: u64,
+                        keys: (&Ed25519KeyPair, &Ed25519KeyPair),
+                    ) -> Result<ReceiptPin, ()> {
+                        self.publish_with(h, c, prior, wire, now, keys, |_| Ok(()))
+                    }
+                    #[allow(clippy::too_many_arguments)]
+                    fn publish_with(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        prior: ReceiptPin,
+                        wire: &[u8],
+                        now: u64,
+                        keys: (&Ed25519KeyPair, &Ed25519KeyPair),
+                        after_history: impl FnOnce([u8; 32]) -> Result<(), ()>,
+                    ) -> Result<ReceiptPin, ()> {
+                        let (root, owner) = keys;
+                        self.verify(h, c, prior)?;
+                        if root.public_key().as_ref() != h.root
+                            || owner.public_key().as_ref() != c.public
+                        {
+                            return Err(());
+                        }
+                        let status = h.decode_status(wire)?;
+                        if prior.head.sequence.checked_add(1) != Some(status.sequence)
+                            || status.sequence > MAX_HISTORY
+                            || status.issuer == c.public
+                            || !(status.start <= now && now < status.end)
+                        {
+                            return Err(());
+                        }
+                        if let Some((s, _)) = h.reconstruct(prior.head)? {
+                            History::transition(&s, &status)?;
+                        } else if hash(wire) != h.genesis {
+                            return Err(());
+                        }
+                        let mut record = LINK.to_vec();
+                        record.extend_from_slice(&prior.head.digest);
+                        record.extend_from_slice(wire);
+                        record.extend_from_slice(root.sign(&record).as_ref());
+                        let next = Head {
+                            sequence: status.sequence,
+                            digest: hash(&record),
+                        };
+                        let mut intent = Self::body(c, prior, next)?;
+                        intent.extend_from_slice(owner.sign(&intent).as_ref());
+                        self.verify(h, c, prior)?;
+                        let mut f = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(self.store.slot(next.sequence))
+                            .map_err(|_| ())?;
+                        f.write_all(&intent).map_err(|_| ())?;
+                        f.sync_all().map_err(|_| ())?;
+                        self.store.fd.sync_all().map_err(|_| ())?;
+                        let expected = hash(&intent);
+                        if self.verify_intent(c, prior, next)? != expected {
+                            return Err(());
+                        }
+                        if h.append(prior.head, wire, now, root)? != next {
+                            return Err(());
+                        }
+                        after_history(expected)?;
+                        self.finish_receipt(h, c, prior, next, expected, owner)
+                    }
+                    // Explicit forward-only recovery of a fully published
+                    // history with an intact intent and absent receipt.
+                    // A partial receipt is evidence and is never overwritten.
+                    fn finish_receipt(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        prior: ReceiptPin,
+                        next: Head,
+                        intent_pin: [u8; 32],
+                        owner: &Ed25519KeyPair,
+                    ) -> Result<ReceiptPin, ()> {
+                        self.separate(h, c)?;
+                        self.store.inventory(next.sequence)?;
+                        h.reconstruct(next)?.ok_or(())?;
+                        c.receipts(h, prior)?;
+                        self.prefix(h, c, prior)?;
+                        if self.verify_intent(c, prior, next)? != intent_pin {
+                            return Err(());
+                        }
+                        let accepted = c.publish(h, prior, next, owner)?;
+                        self.verify(h, c, accepted)?;
+                        Ok(accepted)
+                    }
+                }
+
+                #[test]
+                fn coordinated_history_receipt_and_intent_reopen() {
+                    let case = Case::new();
+                    let dir = Sandbox::new();
+                    let (h, _, w) = init(&case, &dir);
+                    let cd = Sandbox::new();
+                    let s = store(&h, &cd);
+                    let owner = issuer();
+                    let c = Custodian {
+                        store: &s,
+                        public: public_key(&owner),
+                    };
+                    let id = Sandbox::new();
+                    let i = store(&h, &id);
+                    let o = Coordinator { store: &i };
+                    let zero = c.genesis().unwrap();
+                    let one = o
+                        .publish(&h, &c, zero, &w, 15, (&case.root, &owner))
+                        .unwrap();
+                    let reopened = store(&h, &id);
+                    let r = Coordinator { store: &reopened };
+                    assert_eq!(
+                        r.reserve(&h, &c, one, &case),
+                        Ok(Reservation::ReservedFixtureOnly)
+                    );
+                    assert_eq!(r.reserve(&h, &c, one, &case), Ok(Reservation::AlreadySpent));
+                    let mut status = case.status();
+                    status.sequence = 2;
+                    status.revoked = vec![case.t.id];
+                    let (w, _) = signed(&status, &case.root);
+                    let two = r
+                        .publish(&h, &c, one, &w, 15, (&case.root, &owner))
+                        .unwrap();
+                    assert!(r.verify(&h, &c, two).is_ok());
+                    assert!(r.reserve(&h, &c, two, &case).is_err());
+                    assert!(r.verify(&h, &c, one).is_err());
+                }
+                #[test]
+                fn interrupted_history_can_finish_only_exact_retained_intent() {
+                    let case = Case::new();
+                    let dir = Sandbox::new();
+                    let (h, _, w) = init(&case, &dir);
+                    let cd = Sandbox::new();
+                    let s = store(&h, &cd);
+                    let owner = issuer();
+                    let c = Custodian {
+                        store: &s,
+                        public: public_key(&owner),
+                    };
+                    let id = Sandbox::new();
+                    let i = store(&h, &id);
+                    let o = Coordinator { store: &i };
+                    let zero = c.genesis().unwrap();
+                    let mut pin = [0; 32];
+                    assert!(o
+                        .publish_with(&h, &c, zero, &w, 15, (&case.root, &owner), |p| {
+                            pin = p;
+                            Err(())
+                        })
+                        .is_err());
+                    assert!(o.reserve(&h, &c, zero, &case).is_err());
+                    case.empty();
+                    assert!(o
+                        .publish(&h, &c, zero, &w, 15, (&case.root, &owner))
+                        .is_err());
+                    let next = Head {
+                        sequence: 1,
+                        digest: hash(&h.read(1).unwrap()),
+                    };
+                    assert!(o
+                        .finish_receipt(&h, &c, zero, next, [8; 32], &owner)
+                        .is_err());
+                    let accepted = o.finish_receipt(&h, &c, zero, next, pin, &owner).unwrap();
+                    assert_eq!(
+                        o.reserve(&h, &c, accepted, &case),
+                        Ok(Reservation::ReservedFixtureOnly)
+                    );
+                    assert!(o.finish_receipt(&h, &c, zero, next, pin, &owner).is_err());
+                }
+                #[test]
+                fn bypass_and_tampering_deny_coordinated_acceptance() {
+                    let case = Case::new();
+                    let dir = Sandbox::new();
+                    let (h, z, w) = init(&case, &dir);
+                    let cd = Sandbox::new();
+                    let s = store(&h, &cd);
+                    let owner = issuer();
+                    let c = Custodian {
+                        store: &s,
+                        public: public_key(&owner),
+                    };
+                    let id = Sandbox::new();
+                    let i = store(&h, &id);
+                    let o = Coordinator { store: &i };
+                    let zero = c.genesis().unwrap();
+                    let one = h.append(z, &w, 15, &case.root).unwrap();
+                    let accepted = c.publish(&h, zero, one, &owner).unwrap();
+                    assert!(c.verify(&h, accepted).is_ok());
+                    assert!(o.reserve(&h, &c, accepted, &case).is_err());
+                    case.empty();
+                    assert!(Coordinator { store: &s }.verify(&h, &c, accepted).is_err());
+                    let mut intent = Coordinator::body(&c, zero, one).unwrap();
+                    intent.extend_from_slice(owner.sign(&intent).as_ref());
+                    intent[INTENT_BODY] ^= 1;
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(i.slot(1))
+                        .unwrap();
+                    f.write_all(&intent).unwrap();
+                    f.sync_all().unwrap();
+                    assert!(o.verify(&h, &c, accepted).is_err());
+                }
+                #[test]
+                fn partial_receipt_cannot_be_repaired_by_overwrite() {
+                    let case = Case::new();
+                    let dir = Sandbox::new();
+                    let (h, _, w) = init(&case, &dir);
+                    let cd = Sandbox::new();
+                    let s = store(&h, &cd);
+                    let owner = issuer();
+                    let c = Custodian {
+                        store: &s,
+                        public: public_key(&owner),
+                    };
+                    let id = Sandbox::new();
+                    let i = store(&h, &id);
+                    let o = Coordinator { store: &i };
+                    let zero = c.genesis().unwrap();
+                    let mut pin = [0; 32];
+                    assert!(o
+                        .publish_with(&h, &c, zero, &w, 15, (&case.root, &owner), |p| {
+                            pin = p;
+                            Err(())
+                        })
+                        .is_err());
+                    let next = Head {
+                        sequence: 1,
+                        digest: hash(&h.read(1).unwrap()),
+                    };
+                    assert!(c
+                        .publish_with(&h, zero, next, &owner, |f, b| {
+                            f.write_all(&b[..16]).unwrap();
+                            f.sync_all().unwrap();
+                            Err(())
+                        })
+                        .is_err());
+                    assert!(o.finish_receipt(&h, &c, zero, next, pin, &owner).is_err());
+                    assert_eq!(fs::metadata(s.slot(1)).unwrap().len(), 16);
+                    case.empty();
+                }
+            }
         }
     }
 }

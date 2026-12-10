@@ -2,9 +2,9 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.5 |
+| Internal document revision | rev.6 |
 | External document version | 0.1 (draft) |
-| Last edited | 2026-12-10T09:58:51+00:00 |
+| Last edited | 2026-12-10T10:03:21+00:00 |
 | Status | Synthetic qualification only |
 
 Vault owns workload approval, policy, destination-bound delivery and its existing grant ledger. Keyring owns device key handles, provider assurance and low-level operation reservation. This proposed handoff is not the Vault Secure Environment wire format and does not modify Vault. Review reference: Vault draft PR #16, 2882c1204f27242da0aaeac7e98926660e05e23d (provider, policy and single-use grant modules); separate Vault PR #27, e93e3e05f9eeb6218d32a6eeaa05641c59dbc497, concerns synthetic database reservation, not this ticket.
@@ -28,3 +28,7 @@ The previously disposable public synthetic vector from Vault PR #30 at 696d0c323
 ## Independently signed issuer-status custody fixture
 
 A distinct custodian Ed25519 key authenticates each consecutive root-signed status-history head. The receipt body is ASCII goreecloud/trust/issuer-status-custody/v1 plus NUL, sequence u64 big-endian, root public key, initial signed status hash, prior receipt hash, prior history head hash, next history head hash (each 32 bytes); append a 64-byte custodian signature. Genesis receipt hash is SHA-256 of that domain plus root public key, genesis hash and custodian public key. A separate pinned private directory reuses the bounded status slot file primitives; its records use the disjoint receipt wire domain. Full history replay and all corresponding receipt hashes/signatures must authenticate against an independently retained exact expected head/receipt pin. Custodian must differ from root and enrolled issuer. Receipt publication is exclusive, synchronized, and verifies the exact prior prefix and new history; inactive or expired snapshots may be witnessed but cannot authorize admission. Missing, lagging, forked, partial or tampered receipts deny custody-aware reservation. No live deployment, independent physical key custody, durable external receipt pin, cross-directory transaction or admission/update lock, real clock or protection against joint rollback. Existing private fixture paths remain available for component tests; Vault has no matching receipt consumer yet. No actual operation execution.
+
+## Coordinated issuer-status publication and explicit receipt recovery
+
+The synthetic coordinator requires a third distinct pinned directory for custodian-signed immutable intents. Intent body: ASCII goreecloud/trust/issuer-status-intent/v1 plus NUL, consecutive sequence u64 BE, root public key, initial signed status hash, prior receipt hash, prior history head, exact predicted next signed history record hash (32 bytes each), followed by 64-byte custodian signature. Intent is exclusively created, synchronized and read back before history publication. All corresponding intents, history and receipts must authenticate against the exact expected head/receipt before coordinated admission. Explicit forward-only receipt completion requires the externally retained exact intent hash, prior receipt pin, exact already-published authenticated next history head and custodian signer. It cannot overwrite a partial receipt, complete an intent-only or partial history, infer a trusted pin, or undo a revocation. No automatic recovery, global admission/update lock, physical crash guarantee, atomic cross-directory transaction, independent external pin storage or joint rollback protection. Earlier private paths remain available for negative tests. Vault does not implement this coordination gate. No real key operations.
