@@ -2302,80 +2302,10 @@ mod persistence {
                     .join(format!("lifecycle-{sequence:016x}.bin"))
             }
             fn inventory(&self, count: u64) -> Result<(), ()> {
-                if count > MAX_EVENTS {
-                    return Err(());
-                }
-                self.dir.check()?;
-                let mut seen = std::collections::BTreeSet::new();
-                for entry in fs::read_dir(self.dir.anchored()).map_err(|_| ())? {
-                    if seen.len() >= count as usize {
-                        return Err(());
-                    }
-                    let n = entry
-                        .map_err(|_| ())?
-                        .file_name()
-                        .into_string()
-                        .map_err(|_| ())?;
-                    let hex = n
-                        .strip_prefix("lifecycle-")
-                        .and_then(|s| s.strip_suffix(".bin"))
-                        .ok_or(())?;
-                    if hex.len() != 16 {
-                        return Err(());
-                    }
-                    let seq = u64::from_str_radix(hex, 16).map_err(|_| ())?;
-                    if format!("{seq:016x}") != hex || seq == 0 || seq > count || !seen.insert(seq)
-                    {
-                        return Err(());
-                    }
-                }
-                if seen.len() != count as usize {
-                    return Err(());
-                }
-                self.dir.check()
+                bounded_inventory(self.dir, count, "lifecycle-")
             }
             fn read(&self, sequence: u64) -> Result<Vec<u8>, ()> {
-                self.dir.check()?;
-                let path = self.slot(sequence);
-                let f = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-                    .open(&path)
-                    .map_err(|_| ())?;
-                let m = f.metadata().map_err(|_| ())?;
-                if !m.is_file()
-                    || m.mode() & 0o7777 != 0o600
-                    || m.nlink() != 1
-                    || m.uid() != self.dir.fd.metadata().map_err(|_| ())?.uid()
-                    || m.len() > MAX_EVENT as u64
-                {
-                    return Err(());
-                }
-                let mut bytes = Vec::new();
-                (&f).take((MAX_EVENT + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| ())?;
-                let same = |x: &fs::Metadata| {
-                    x.is_file()
-                        && x.dev() == m.dev()
-                        && x.ino() == m.ino()
-                        && x.mode() == m.mode()
-                        && x.uid() == m.uid()
-                        && x.nlink() == 1
-                        && x.len() == m.len()
-                        && x.mtime() == m.mtime()
-                        && x.mtime_nsec() == m.mtime_nsec()
-                        && x.ctime() == m.ctime()
-                        && x.ctime_nsec() == m.ctime_nsec()
-                };
-                if bytes.len() as u64 != m.len()
-                    || !same(&f.metadata().map_err(|_| ())?)
-                    || !same(&fs::symlink_metadata(path).map_err(|_| ())?)
-                {
-                    return Err(());
-                }
-                self.dir.check()?;
-                Ok(bytes)
+                read_bounded_slot(self.dir, &self.slot(sequence), MAX_EVENT)
             }
             fn verify_event<'a>(
                 &self,
@@ -3125,6 +3055,531 @@ mod persistence {
             let frozen = replay_decision(&state, &freeze).unwrap();
             assert!(replay_decision(&frozen, &cert).is_err());
             assert!(replay_decision(&frozen, &freeze).is_err());
+        }
+        fn bounded_inventory(dir: &Directory, count: u64, prefix: &str) -> Result<(), ()> {
+            if count > MAX_EVENTS {
+                return Err(());
+            }
+            dir.check()?;
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in fs::read_dir(dir.anchored()).map_err(|_| ())? {
+                if seen.len() >= count as usize {
+                    return Err(());
+                }
+                let n = entry
+                    .map_err(|_| ())?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| ())?;
+                let hex = n
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.strip_suffix(".bin"))
+                    .ok_or(())?;
+                if hex.len() != 16 {
+                    return Err(());
+                }
+                let seq = u64::from_str_radix(hex, 16).map_err(|_| ())?;
+                if format!("{seq:016x}") != hex || seq == 0 || seq > count || !seen.insert(seq) {
+                    return Err(());
+                }
+            }
+            if seen.len() != count as usize {
+                return Err(());
+            }
+            dir.check()
+        }
+        fn read_bounded_slot(dir: &Directory, path: &Path, maximum: usize) -> Result<Vec<u8>, ()> {
+            dir.check()?;
+            let f = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .open(path)
+                .map_err(|_| ())?;
+            let m = f.metadata().map_err(|_| ())?;
+            if !m.is_file()
+                || m.mode() & 0o7777 != 0o600
+                || m.nlink() != 1
+                || m.uid() != dir.fd.metadata().map_err(|_| ())?.uid()
+                || m.len() > maximum as u64
+            {
+                return Err(());
+            }
+            let mut bytes = Vec::new();
+            (&f).take((maximum + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| ())?;
+            let same = |x: &fs::Metadata| {
+                x.is_file()
+                    && x.dev() == m.dev()
+                    && x.ino() == m.ino()
+                    && x.mode() == m.mode()
+                    && x.uid() == m.uid()
+                    && x.nlink() == 1
+                    && x.len() == m.len()
+                    && x.mtime() == m.mtime()
+                    && x.mtime_nsec() == m.mtime_nsec()
+                    && x.ctime() == m.ctime()
+                    && x.ctime_nsec() == m.ctime_nsec()
+            };
+            if bytes.len() as u64 != m.len()
+                || !same(&f.metadata().map_err(|_| ())?)
+                || !same(&fs::symlink_metadata(path).map_err(|_| ())?)
+            {
+                return Err(());
+            }
+            dir.check()?;
+            Ok(bytes)
+        }
+
+        // An independently enrolled signer and pinned directory retain an
+        // authenticated receipt chain for lifecycle heads. Still a local
+        // fixture: independent physical custody must be qualified separately.
+        const CUSTODY_DOMAIN: &[u8] = b"goreecloud/keyring/lifecycle-head-custody/v1\0";
+        const CUSTODY_BODY: usize = CUSTODY_DOMAIN.len() + 8 + 4 * 32;
+        const CUSTODY_WIRE: usize = CUSTODY_BODY + 64;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct CustodyPin {
+            journal: StatePin,
+            receipt: [u8; 32],
+        }
+        struct Custody<'a> {
+            dir: &'a Directory,
+            root: [u8; 32],
+            witness: [u8; 32],
+            public: [u8; 32],
+        }
+        impl Custody<'_> {
+            fn genesis(&self) -> Result<CustodyPin, ()> {
+                if self.root == [0; 32] || self.public == [0; 32] || self.public == self.witness {
+                    return Err(());
+                }
+                let mut body = CUSTODY_DOMAIN.to_vec();
+                for v in [self.root, self.witness, self.public] {
+                    body.extend_from_slice(&v);
+                }
+                Ok(CustodyPin {
+                    journal: StatePin {
+                        sequence: 0,
+                        head: self.root,
+                    },
+                    receipt: hash(&body),
+                })
+            }
+            fn slot(&self, seq: u64) -> PathBuf {
+                self.dir.anchored().join(format!("custody-{seq:016x}.bin"))
+            }
+            fn body(&self, prior: CustodyPin, next: StatePin) -> Result<Vec<u8>, ()> {
+                if next.sequence > MAX_EVENTS
+                    || prior.journal.sequence.checked_add(1) != Some(next.sequence)
+                    || next.head == [0; 32]
+                    || next.head == prior.journal.head
+                    || prior.receipt == [0; 32]
+                {
+                    return Err(());
+                }
+                let mut b = CUSTODY_DOMAIN.to_vec();
+                b.extend_from_slice(&next.sequence.to_be_bytes());
+                for x in [self.root, prior.receipt, prior.journal.head, next.head] {
+                    b.extend_from_slice(&x);
+                }
+                Ok(b)
+            }
+            fn verify(&self, expected: CustodyPin) -> Result<(), ()> {
+                bounded_inventory(self.dir, expected.journal.sequence, "custody-")?;
+                let mut prior = self.genesis()?;
+                for seq in 1..=expected.journal.sequence {
+                    let wire = read_bounded_slot(self.dir, &self.slot(seq), CUSTODY_WIRE)?;
+                    if wire.len() != CUSTODY_WIRE {
+                        return Err(());
+                    }
+                    let next = StatePin {
+                        sequence: seq,
+                        head: wire[CUSTODY_BODY - 32..CUSTODY_BODY]
+                            .try_into()
+                            .map_err(|_| ())?,
+                    };
+                    let body = self.body(prior, next)?;
+                    if wire[..CUSTODY_BODY] != body {
+                        return Err(());
+                    }
+                    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, self.public)
+                        .verify(&body, &wire[CUSTODY_BODY..])
+                        .map_err(|_| ())?;
+                    prior = CustodyPin {
+                        journal: next,
+                        receipt: hash(&wire),
+                    };
+                }
+                if prior != expected {
+                    return Err(());
+                }
+                bounded_inventory(self.dir, expected.journal.sequence, "custody-")
+            }
+            fn check_journal(&self, j: &Journal<'_>, pin: StatePin) -> Result<TrustState, ()> {
+                if self.root != j.root
+                    || self.witness != j.public
+                    || (self.dir.dev, self.dir.ino) == (j.dir.dev, j.dir.ino)
+                    || self.public == j.initial.genesis.checkpoint.signer
+                {
+                    return Err(());
+                }
+                let state = j.reconstruct(pin)?;
+                if self.public == state.genesis.checkpoint.signer
+                    || state.retired.contains(&self.public)
+                {
+                    return Err(());
+                }
+                Ok(state)
+            }
+            fn current(&self, j: &Journal<'_>, expected: CustodyPin) -> Result<TrustState, ()> {
+                self.verify(expected)?;
+                let state = self.check_journal(j, expected.journal)?;
+                self.verify(expected)?;
+                Ok(state)
+            }
+            fn publish(
+                &self,
+                j: &Journal<'_>,
+                prior: CustodyPin,
+                next: StatePin,
+                authority: &Ed25519KeyPair,
+            ) -> Result<CustodyPin, ()> {
+                self.publish_with(j, prior, next, authority, |f, b| {
+                    f.write_all(b).map_err(|_| ())
+                })
+            }
+            fn publish_with(
+                &self,
+                j: &Journal<'_>,
+                prior: CustodyPin,
+                next: StatePin,
+                authority: &Ed25519KeyPair,
+                write: impl FnOnce(&mut File, &[u8]) -> Result<(), ()>,
+            ) -> Result<CustodyPin, ()> {
+                if public(authority) != self.public {
+                    return Err(());
+                }
+                self.verify(prior)?;
+                let mut wire = self.body(prior, next)?;
+                self.check_journal(j, next)?;
+                // The new verified journal must extend the exact prior
+                // custody pin, not replace its prefix with another history.
+                if prior.journal.sequence > 0
+                    && hash(&j.read(prior.journal.sequence)?) != prior.journal.head
+                {
+                    return Err(());
+                }
+                if prior.journal.sequence == 0 && prior.journal.head != j.root {
+                    return Err(());
+                }
+                wire.extend_from_slice(authority.sign(&wire).as_ref());
+                self.verify(prior)?;
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(self.slot(next.sequence))
+                    .map_err(|_| ())?;
+                write(&mut f, &wire)?;
+                f.sync_all().map_err(|_| ())?;
+                self.dir.fd.sync_all().map_err(|_| ())?;
+                let result = CustodyPin {
+                    journal: next,
+                    receipt: hash(&wire),
+                };
+                self.current(j, result)?;
+                Ok(result)
+            }
+        }
+        #[test]
+        fn independent_custody_requires_exact_current_journal_and_reopens() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let prior = c.genesis().unwrap();
+            assert!(c.current(&j, prior).is_ok());
+            let cert = freeze_cert(&state, &g, &witness);
+            let (next, _) = j
+                .commit(
+                    (prior.journal, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &witness,
+                )
+                .unwrap();
+            assert!(c.current(&j, prior).is_err());
+            let accepted = c.publish(&j, prior, next, &owner).unwrap();
+            let reopened = cs.directory();
+            let r = Custody {
+                dir: &reopened,
+                ..c
+            };
+            assert!(r.current(&j, accepted).unwrap().frozen);
+            assert!(r.current(&j, prior).is_err());
+            assert!(r.publish(&j, prior, next, &owner).is_err());
+        }
+        #[test]
+        fn custody_rejects_wrong_signer_and_partial_receipt() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let prior = c.genesis().unwrap();
+            let cert = freeze_cert(&state, &g, &witness);
+            let (next, _) = j
+                .commit(
+                    (prior.journal, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &witness,
+                )
+                .unwrap();
+            assert!(c.publish(&j, prior, next, &witness).is_err());
+            assert!(c
+                .publish_with(&j, prior, next, &owner, |f, b| {
+                    f.write_all(&b[..16]).unwrap();
+                    f.sync_all().unwrap();
+                    Err(())
+                })
+                .is_err());
+            assert_eq!(fs::metadata(c.slot(1)).unwrap().len(), 16);
+            assert!(c.current(&j, prior).is_err());
+            assert!(c.publish(&j, prior, next, &owner).is_err());
+        }
+        #[test]
+        fn custody_rejects_role_collision_and_shared_directory() {
+            let (_, _, _, old, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let g = prior_anchor(&original);
+            let state = TrustState::initial(g, public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&witness),
+            };
+            assert!(c.genesis().is_err());
+            let c = Custody {
+                public: public(&old),
+                ..c
+            };
+            assert!(c.current(&j, c.genesis().unwrap()).is_err());
+            let c = Custody {
+                dir: &jd,
+                public: public(&owner),
+                ..c
+            };
+            assert!(c.current(&j, c.genesis().unwrap()).is_err());
+        }
+        #[test]
+        fn custody_rejects_tampered_receipt_and_wrong_expected_head() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let prior = c.genesis().unwrap();
+            let cert = freeze_cert(&state, &g, &witness);
+            let (next, _) = j
+                .commit(
+                    (prior.journal, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &witness,
+                )
+                .unwrap();
+            let bad = StatePin {
+                head: hash(b"alternate fixture"),
+                ..next
+            };
+            assert!(c.publish(&j, prior, bad, &owner).is_err());
+            let accepted = c.publish(&j, prior, next, &owner).unwrap();
+            assert!(c
+                .current(
+                    &j,
+                    CustodyPin {
+                        receipt: hash(b"wrong receipt"),
+                        ..accepted
+                    }
+                )
+                .is_err());
+            let mut wire = fs::read(c.slot(1)).unwrap();
+            wire[CUSTODY_BODY] ^= 1;
+            fs::write(c.slot(1), wire).unwrap();
+            assert!(c.current(&j, accepted).is_err());
+        }
+        #[test]
+        fn custody_retains_both_rotation_and_freeze_and_rejects_skips() {
+            let (raw, m, wires, old, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let prior = c.genesis().unwrap();
+            let n = Checkpoint::retain(&m, public(&new));
+            let bytes = m.canonical().unwrap();
+            let sig = new.sign(&bytes);
+            let dest = Sandbox::new();
+            let d = dest.directory();
+            restore_wire(&n, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+            let proof = VerifiedRecovery {
+                manifest: &bytes,
+                signature: sig.as_ref(),
+                raw: &raw,
+                destination: &d,
+            };
+            let cert = certificate(&state, &g, &n, [&old, &new, &witness]);
+            let (p1, rotated) = j
+                .commit(
+                    (prior.journal, &state),
+                    (&w, &g),
+                    Decision::Rotate {
+                        next: &n,
+                        certificate: &cert,
+                        proof: &proof,
+                    },
+                    &witness,
+                )
+                .unwrap();
+            let collision = Custody {
+                public: public(&new),
+                ..c
+            };
+            assert!(collision
+                .publish(&j, collision.genesis().unwrap(), p1, &new)
+                .is_err());
+            let c1 = c.publish(&j, prior, p1, &owner).unwrap();
+            let ns = Sandbox::new();
+            let nd = ns.directory();
+            let nw = Witness {
+                dir: &nd,
+                public: public(&witness),
+            };
+            let freeze = freeze_cert(&rotated, &rotated.genesis, &witness);
+            let (p2, _) = j
+                .commit(
+                    (p1, &rotated),
+                    (&nw, &rotated.genesis),
+                    Decision::Freeze {
+                        certificate: &freeze,
+                    },
+                    &witness,
+                )
+                .unwrap();
+            assert!(c.publish(&j, prior, p2, &owner).is_err());
+            assert!(c.current(&j, c1).is_err());
+            let c2 = c.publish(&j, c1, p2, &owner).unwrap();
+            assert!(c.current(&j, c2).unwrap().frozen);
+            fs::remove_file(c.slot(1)).unwrap();
+            assert!(c.current(&j, c2).is_err());
         }
     }
 }
