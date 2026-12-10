@@ -3581,5 +3581,459 @@ mod persistence {
             fs::remove_file(c.slot(1)).unwrap();
             assert!(c.current(&j, c2).is_err());
         }
+
+        // An immutable signed intent must precede either journal or custody
+        // mutation. An intent without its exact journal and receipt denies
+        // current-state acceptance. No automatic repair is allowed.
+        const INTENT_DOMAIN: &[u8] = b"goreecloud/keyring/lifecycle-intent/v1\0";
+        const INTENT_BODY: usize = INTENT_DOMAIN.len() + 8 + 4 * 32;
+        const INTENT_WIRE: usize = INTENT_BODY + 64;
+        struct Coordinator<'a> {
+            dir: &'a Directory,
+        }
+        impl Coordinator<'_> {
+            fn slot(&self, seq: u64) -> PathBuf {
+                self.dir.anchored().join(format!("intent-{seq:016x}.bin"))
+            }
+            fn body(
+                &self,
+                c: &Custody<'_>,
+                prior: CustodyPin,
+                next: StatePin,
+            ) -> Result<Vec<u8>, ()> {
+                c.body(prior, next)?;
+                let mut b = INTENT_DOMAIN.to_vec();
+                b.extend_from_slice(&next.sequence.to_be_bytes());
+                for x in [c.root, prior.receipt, prior.journal.head, next.head] {
+                    b.extend_from_slice(&x);
+                }
+                Ok(b)
+            }
+            fn separate(&self, j: &Journal<'_>, c: &Custody<'_>) -> Result<(), ()> {
+                if [(j.dir.dev, j.dir.ino), (c.dir.dev, c.dir.ino)]
+                    .contains(&(self.dir.dev, self.dir.ino))
+                {
+                    return Err(());
+                }
+                self.dir.check()
+            }
+            fn current(
+                &self,
+                j: &Journal<'_>,
+                c: &Custody<'_>,
+                expected: CustodyPin,
+            ) -> Result<TrustState, ()> {
+                self.separate(j, c)?;
+                bounded_inventory(self.dir, expected.journal.sequence, "intent-")?;
+                let state = c.current(j, expected)?;
+                let mut prior = c.genesis()?;
+                for seq in 1..=expected.journal.sequence {
+                    let next = StatePin {
+                        sequence: seq,
+                        head: hash(&j.read(seq)?),
+                    };
+                    let wire = read_bounded_slot(self.dir, &self.slot(seq), INTENT_WIRE)?;
+                    let body = self.body(c, prior, next)?;
+                    if wire.len() != INTENT_WIRE || wire[..INTENT_BODY] != body {
+                        return Err(());
+                    }
+                    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, c.public)
+                        .verify(&body, &wire[INTENT_BODY..])
+                        .map_err(|_| ())?;
+                    let receipt = read_bounded_slot(c.dir, &c.slot(seq), CUSTODY_WIRE)?;
+                    if receipt.len() != CUSTODY_WIRE
+                        || receipt[..CUSTODY_BODY] != c.body(prior, next)?
+                    {
+                        return Err(());
+                    }
+                    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, c.public)
+                        .verify(&receipt[..CUSTODY_BODY], &receipt[CUSTODY_BODY..])
+                        .map_err(|_| ())?;
+                    prior = CustodyPin {
+                        journal: next,
+                        receipt: hash(&receipt),
+                    };
+                }
+                if prior != expected {
+                    return Err(());
+                }
+                bounded_inventory(self.dir, expected.journal.sequence, "intent-")?;
+                Ok(state)
+            }
+            // Freeze priority is explicit within a submitted batch, not
+            // preemption of an already admitted transaction. An invalid
+            // freeze never falls back to the competing rotation.
+            fn commit(
+                &self,
+                j: &Journal<'_>,
+                c: &Custody<'_>,
+                prior: CustodyPin,
+                request: CoordinatedRequest<'_>,
+                keys: (&Ed25519KeyPair, &Ed25519KeyPair),
+            ) -> Result<CustodyPin, ()> {
+                self.commit_with(j, c, prior, request, keys, || Ok(()))
+            }
+            fn commit_with(
+                &self,
+                j: &Journal<'_>,
+                c: &Custody<'_>,
+                prior: CustodyPin,
+                request: CoordinatedRequest<'_>,
+                keys: (&Ed25519KeyPair, &Ed25519KeyPair),
+                after_intent: impl FnOnce() -> Result<(), ()>,
+            ) -> Result<CustodyPin, ()> {
+                let state = self.current(j, c, prior)?;
+                let (w, tip) = request.chain;
+                let (witness, owner) = keys;
+                if public(witness) != j.public
+                    || public(owner) != c.public
+                    || (self.dir.dev, self.dir.ino) == (w.dir.dev, w.dir.ino)
+                    || (c.dir.dev, c.dir.ino) == (w.dir.dev, w.dir.ino)
+                    || (j.dir.dev, j.dir.ino) == (w.dir.dev, w.dir.ino)
+                {
+                    return Err(());
+                }
+                let decision = match request.freeze {
+                    Some(cert) => Decision::Freeze { certificate: cert },
+                    None => request.decision,
+                };
+                let (next, cert) = match &decision {
+                    Decision::Rotate {
+                        next,
+                        certificate,
+                        proof,
+                    } => {
+                        let id = (proof.destination.dev, proof.destination.ino);
+                        if [
+                            (self.dir.dev, self.dir.ino),
+                            (c.dir.dev, c.dir.ino),
+                            (j.dir.dev, j.dir.ino),
+                        ]
+                        .contains(&id)
+                            || next.signer == c.public
+                        {
+                            return Err(());
+                        }
+                        (
+                            state.rotate(w, tip, next, certificate, proof)?,
+                            *certificate,
+                        )
+                    }
+                    Decision::Freeze { certificate } => {
+                        (state.freeze(w, tip, certificate)?, *certificate)
+                    }
+                };
+                let seq = prior.journal.sequence.checked_add(1).ok_or(())?;
+                let predicted =
+                    event_wire(seq, prior.journal.head, &next.state_bytes()?, cert, witness)?;
+                let expected = StatePin {
+                    sequence: seq,
+                    head: hash(&predicted),
+                };
+                let mut intent = self.body(c, prior, expected)?;
+                intent.extend_from_slice(owner.sign(&intent).as_ref());
+                self.current(j, c, prior)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(self.slot(seq))
+                    .map_err(|_| ())?;
+                file.write_all(&intent).map_err(|_| ())?;
+                file.sync_all().map_err(|_| ())?;
+                self.dir.fd.sync_all().map_err(|_| ())?;
+                if read_bounded_slot(self.dir, &self.slot(seq), INTENT_WIRE)? != intent {
+                    return Err(());
+                }
+                after_intent()?;
+                let (actual, _) = j.commit((prior.journal, &state), (w, tip), decision, witness)?;
+                if actual != expected {
+                    return Err(());
+                }
+                let accepted = c.publish(j, prior, actual, owner)?;
+                self.current(j, c, accepted)?;
+                Ok(accepted)
+            }
+        }
+        struct CoordinatedRequest<'a> {
+            chain: (&'a Witness<'a>, &'a Anchor),
+            decision: Decision<'a>,
+            freeze: Option<&'a [u8]>,
+        }
+        #[test]
+        fn coordinated_freeze_reopens_exact_intent_history() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let os = Sandbox::new();
+            let od = os.directory();
+            let o = Coordinator { dir: &od };
+            let prior = c.genesis().unwrap();
+            let cert = freeze_cert(&state, &g, &witness);
+            let accepted = o
+                .commit(
+                    &j,
+                    &c,
+                    prior,
+                    CoordinatedRequest {
+                        chain: (&w, &g),
+                        decision: Decision::Freeze { certificate: &cert },
+                        freeze: None,
+                    },
+                    (&witness, &owner),
+                )
+                .unwrap();
+            let reopened = os.directory();
+            let r = Coordinator { dir: &reopened };
+            assert!(r.current(&j, &c, accepted).unwrap().frozen);
+            assert!(r.current(&j, &c, prior).is_err());
+            fs::remove_file(o.slot(1)).unwrap();
+            assert!(r.current(&j, &c, accepted).is_err());
+        }
+        #[test]
+        fn interrupted_intent_blocks_old_state_and_retry() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let os = Sandbox::new();
+            let od = os.directory();
+            let o = Coordinator { dir: &od };
+            let prior = c.genesis().unwrap();
+            let cert = freeze_cert(&state, &g, &witness);
+            let request = || CoordinatedRequest {
+                chain: (&w, &g),
+                decision: Decision::Freeze { certificate: &cert },
+                freeze: None,
+            };
+            assert!(o
+                .commit_with(&j, &c, prior, request(), (&witness, &owner), || Err(()))
+                .is_err());
+            assert!(c.current(&j, prior).is_ok()); // only coordinated path sees the intent
+            assert!(o.current(&j, &c, prior).is_err());
+            assert!(o
+                .commit(&j, &c, prior, request(), (&witness, &owner))
+                .is_err());
+            assert_eq!(fs::metadata(o.slot(1)).unwrap().len(), INTENT_WIRE as u64);
+        }
+        #[test]
+        fn submitted_freeze_wins_over_rotation_and_invalid_freeze_never_falls_back() {
+            let (raw, m, wires, old, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let new = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let os = Sandbox::new();
+            let od = os.directory();
+            let o = Coordinator { dir: &od };
+            let prior = c.genesis().unwrap();
+            let n = Checkpoint::retain(&m, public(&new));
+            let bytes = m.canonical().unwrap();
+            let sig = new.sign(&bytes);
+            let dest = Sandbox::new();
+            let d = dest.directory();
+            restore_wire(&n, &bytes, sig.as_ref(), &raw, &wires, &d).unwrap();
+            let proof = VerifiedRecovery {
+                manifest: &bytes,
+                signature: sig.as_ref(),
+                raw: &raw,
+                destination: &d,
+            };
+            let rotate = certificate(&state, &g, &n, [&old, &new, &witness]);
+            let freeze = freeze_cert(&state, &g, &witness);
+            let request = |cert| CoordinatedRequest {
+                chain: (&w, &g),
+                decision: Decision::Rotate {
+                    next: &n,
+                    certificate: &rotate,
+                    proof: &proof,
+                },
+                freeze: Some(cert),
+            };
+            assert!(o
+                .commit(&j, &c, prior, request(b"invalid"), (&witness, &owner))
+                .is_err());
+            assert!(o.current(&j, &c, prior).is_ok());
+            let accepted = o
+                .commit(&j, &c, prior, request(&freeze), (&witness, &owner))
+                .unwrap();
+            let result = o.current(&j, &c, accepted).unwrap();
+            assert!(result.frozen);
+            assert!(result.retired.is_empty());
+        }
+        #[test]
+        fn coordinated_intent_cannot_be_skipped_by_lower_level_commit() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let os = Sandbox::new();
+            let od = os.directory();
+            let o = Coordinator { dir: &od };
+            let prior = c.genesis().unwrap();
+            let cert = freeze_cert(&state, &g, &witness);
+            let (next, _) = j
+                .commit(
+                    (prior.journal, &state),
+                    (&w, &g),
+                    Decision::Freeze { certificate: &cert },
+                    &witness,
+                )
+                .unwrap();
+            let accepted = c.publish(&j, prior, next, &owner).unwrap();
+            assert!(c.current(&j, accepted).is_ok());
+            assert!(o.current(&j, &c, accepted).is_err());
+        }
+        #[test]
+        fn coordinated_intent_tampering_and_shared_directory_denied() {
+            let (_, _, _, _, original) = manifest_fixture();
+            let witness = signer();
+            let owner = signer();
+            let g = prior_anchor(&original);
+            let ws = Sandbox::new();
+            let wd = ws.directory();
+            let w = Witness {
+                dir: &wd,
+                public: public(&witness),
+            };
+            let state = TrustState::initial(g.clone(), public(&witness)).unwrap();
+            let js = Sandbox::new();
+            let jd = js.directory();
+            let root = hash(&state.state_bytes().unwrap());
+            let j = Journal {
+                dir: &jd,
+                root,
+                public: public(&witness),
+                initial: &state,
+            };
+            let cs = Sandbox::new();
+            let cd = cs.directory();
+            let c = Custody {
+                dir: &cd,
+                root,
+                witness: public(&witness),
+                public: public(&owner),
+            };
+            let os = Sandbox::new();
+            let od = os.directory();
+            let o = Coordinator { dir: &od };
+            let prior = c.genesis().unwrap();
+            let cert = freeze_cert(&state, &g, &witness);
+            assert!(Coordinator { dir: &jd }.current(&j, &c, prior).is_err());
+            let accepted = o
+                .commit(
+                    &j,
+                    &c,
+                    prior,
+                    CoordinatedRequest {
+                        chain: (&w, &g),
+                        decision: Decision::Freeze { certificate: &cert },
+                        freeze: None,
+                    },
+                    (&witness, &owner),
+                )
+                .unwrap();
+            let mut wire = fs::read(o.slot(1)).unwrap();
+            wire[INTENT_BODY] ^= 1;
+            fs::write(o.slot(1), wire).unwrap();
+            assert!(o.current(&j, &c, accepted).is_err());
+        }
     }
 }
