@@ -1750,6 +1750,12 @@ mod authority {
                 const INTENT: &[u8] = b"goreecloud/trust/issuer-status-intent/v1\0";
                 const INTENT_BODY: usize = INTENT.len() + 8 + 5 * 32;
                 const INTENT_WIRE: usize = INTENT_BODY + 64;
+                #[derive(Clone, Copy)]
+                struct Pending<'a> {
+                    prior: ReceiptPin,
+                    wire: &'a [u8],
+                    intent_pin: [u8; 32],
+                }
                 struct Coordinator<'a> {
                     store: &'a History,
                 }
@@ -1885,13 +1891,27 @@ mod authority {
                         keys: (&Ed25519KeyPair, &Ed25519KeyPair),
                         after_history: impl FnOnce([u8; 32]) -> Result<(), ()>,
                     ) -> Result<ReceiptPin, ()> {
-                        let (root, owner) = keys;
-                        self.verify(h, c, prior)?;
-                        if root.public_key().as_ref() != h.root
-                            || owner.public_key().as_ref() != c.public
-                        {
+                        let (next, intent_pin) = self.prepare(h, c, prior, wire, now, keys)?;
+                        let pending = Pending {
+                            prior,
+                            wire,
+                            intent_pin,
+                        };
+                        if self.append_intended(h, c, pending, now, keys)? != next {
                             return Err(());
                         }
+                        after_history(intent_pin)?;
+                        self.finish_receipt(h, c, prior, next, intent_pin, keys.1)
+                    }
+                    fn predict(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        prior: ReceiptPin,
+                        wire: &[u8],
+                        now: u64,
+                        root: &Ed25519KeyPair,
+                    ) -> Result<Head, ()> {
                         let status = h.decode_status(wire)?;
                         if prior.head.sequence.checked_add(1) != Some(status.sequence)
                             || status.sequence > MAX_HISTORY
@@ -1909,10 +1929,28 @@ mod authority {
                         record.extend_from_slice(&prior.head.digest);
                         record.extend_from_slice(wire);
                         record.extend_from_slice(root.sign(&record).as_ref());
-                        let next = Head {
+                        Ok(Head {
                             sequence: status.sequence,
                             digest: hash(&record),
-                        };
+                        })
+                    }
+                    fn prepare(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        prior: ReceiptPin,
+                        wire: &[u8],
+                        now: u64,
+                        keys: (&Ed25519KeyPair, &Ed25519KeyPair),
+                    ) -> Result<(Head, [u8; 32]), ()> {
+                        let (root, owner) = keys;
+                        self.verify(h, c, prior)?;
+                        if root.public_key().as_ref() != h.root
+                            || owner.public_key().as_ref() != c.public
+                        {
+                            return Err(());
+                        }
+                        let next = self.predict(h, c, prior, wire, now, root)?;
                         let mut intent = Self::body(c, prior, next)?;
                         intent.extend_from_slice(owner.sign(&intent).as_ref());
                         self.verify(h, c, prior)?;
@@ -1929,11 +1967,53 @@ mod authority {
                         if self.verify_intent(c, prior, next)? != expected {
                             return Err(());
                         }
-                        if h.append(prior.head, wire, now, root)? != next {
+                        Ok((next, expected))
+                    }
+
+                    // Recover only the exact authorized bytes of an intent
+                    // with an absent history slot and absent receipt. Freshness
+                    // is checked at recovery, never extended or inferred.
+                    fn finish_intent(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        pending: Pending<'_>,
+                        now: u64,
+                        keys: (&Ed25519KeyPair, &Ed25519KeyPair),
+                    ) -> Result<ReceiptPin, ()> {
+                        let next = self.append_intended(h, c, pending, now, keys)?;
+                        self.finish_receipt(h, c, pending.prior, next, pending.intent_pin, keys.1)
+                    }
+                    fn append_intended(
+                        &self,
+                        h: &History,
+                        c: &Custodian<'_>,
+                        pending: Pending<'_>,
+                        now: u64,
+                        keys: (&Ed25519KeyPair, &Ed25519KeyPair),
+                    ) -> Result<Head, ()> {
+                        let (root, owner) = keys;
+                        self.separate(h, c)?;
+                        if root.public_key().as_ref() != h.root
+                            || owner.public_key().as_ref() != c.public
+                        {
                             return Err(());
                         }
-                        after_history(expected)?;
-                        self.finish_receipt(h, c, prior, next, expected, owner)
+                        // Exact prior history/receipt inventories exclude even
+                        // a partial next slot. Intent must be the only extra slot.
+                        c.verify(h, pending.prior)?;
+                        self.prefix(h, c, pending.prior)?;
+                        let next = self.predict(h, c, pending.prior, pending.wire, now, root)?;
+                        self.store.inventory(next.sequence)?;
+                        if self.verify_intent(c, pending.prior, next)? != pending.intent_pin {
+                            return Err(());
+                        }
+                        c.verify(h, pending.prior)?;
+                        self.store.inventory(next.sequence)?;
+                        if h.append(pending.prior.head, pending.wire, now, root)? != next {
+                            return Err(());
+                        }
+                        Ok(next)
                     }
                     // Explicit forward-only recovery of a fully published
                     // history with an intact intent and absent receipt.
@@ -2111,6 +2191,202 @@ mod authority {
                         .is_err());
                     assert!(o.finish_receipt(&h, &c, zero, next, pin, &owner).is_err());
                     assert_eq!(fs::metadata(s.slot(1)).unwrap().len(), 16);
+                    case.empty();
+                }
+
+                #[test]
+                fn intent_only_recovery_reopens_and_completes_exact_publication() {
+                    let case = Case::new();
+                    let dir = Sandbox::new();
+                    let (h, _, w) = init(&case, &dir);
+                    let cd = Sandbox::new();
+                    let s = store(&h, &cd);
+                    let owner = issuer();
+                    let c = Custodian {
+                        store: &s,
+                        public: public_key(&owner),
+                    };
+                    let id = Sandbox::new();
+                    let i = store(&h, &id);
+                    let o = Coordinator { store: &i };
+                    let zero = c.genesis().unwrap();
+                    let (_, pin) = o
+                        .prepare(&h, &c, zero, &w, 15, (&case.root, &owner))
+                        .unwrap();
+                    assert!(h.reconstruct(zero.head).is_ok());
+                    assert!(o.reserve(&h, &c, zero, &case).is_err());
+                    case.empty();
+                    let reopened = store(&h, &id);
+                    let r = Coordinator { store: &reopened };
+                    let pending = Pending {
+                        prior: zero,
+                        wire: &w,
+                        intent_pin: pin,
+                    };
+                    let accepted = r
+                        .finish_intent(&h, &c, pending, 15, (&case.root, &owner))
+                        .unwrap();
+                    assert_eq!(
+                        r.reserve(&h, &c, accepted, &case),
+                        Ok(Reservation::ReservedFixtureOnly)
+                    );
+                    assert!(r
+                        .finish_intent(&h, &c, pending, 15, (&case.root, &owner))
+                        .is_err());
+                }
+                #[test]
+                fn intent_only_recovery_rejects_substitution_expiry_and_wrong_authorities() {
+                    let case = Case::new();
+                    let dir = Sandbox::new();
+                    let (h, _, w) = init(&case, &dir);
+                    let cd = Sandbox::new();
+                    let s = store(&h, &cd);
+                    let owner = issuer();
+                    let c = Custodian {
+                        store: &s,
+                        public: public_key(&owner),
+                    };
+                    let id = Sandbox::new();
+                    let i = store(&h, &id);
+                    let o = Coordinator { store: &i };
+                    let zero = c.genesis().unwrap();
+                    let first = o
+                        .publish(&h, &c, zero, &w, 15, (&case.root, &owner))
+                        .unwrap();
+                    let mut status = case.status();
+                    status.sequence = 2;
+                    status.active = false;
+                    status.revoked = vec![case.t.id];
+                    let (w, _) = signed(&status, &case.root);
+                    let (_, pin) = o
+                        .prepare(&h, &c, first, &w, 15, (&case.root, &owner))
+                        .unwrap();
+                    let pending = Pending {
+                        prior: first,
+                        wire: &w,
+                        intent_pin: pin,
+                    };
+                    assert!(o
+                        .finish_intent(
+                            &h,
+                            &c,
+                            Pending {
+                                intent_pin: [7; 32],
+                                ..pending
+                            },
+                            15,
+                            (&case.root, &owner)
+                        )
+                        .is_err());
+                    status.revoked.push(99);
+                    let (other, _) = signed(&status, &case.root);
+                    assert!(o
+                        .finish_intent(
+                            &h,
+                            &c,
+                            Pending {
+                                wire: &other,
+                                ..pending
+                            },
+                            15,
+                            (&case.root, &owner)
+                        )
+                        .is_err());
+                    assert!(o
+                        .finish_intent(&h, &c, pending, 30, (&case.root, &owner))
+                        .is_err());
+                    assert!(o
+                        .finish_intent(&h, &c, pending, 15, (&issuer(), &owner))
+                        .is_err());
+                    assert!(o
+                        .finish_intent(&h, &c, pending, 15, (&case.root, &issuer()))
+                        .is_err());
+                    assert!(h.reconstruct(first.head).is_ok());
+                    let two = o
+                        .finish_intent(&h, &c, pending, 15, (&case.root, &owner))
+                        .unwrap();
+                    assert!(o.verify(&h, &c, two).is_ok());
+                    assert!(o.reserve(&h, &c, two, &case).is_err());
+                    case.empty();
+                }
+                #[test]
+                fn intent_only_recovery_preserves_partial_history_and_receipt() {
+                    let case = Case::new();
+                    let dir = Sandbox::new();
+                    let (h, _, w) = init(&case, &dir);
+                    let cd = Sandbox::new();
+                    let s = store(&h, &cd);
+                    let owner = issuer();
+                    let c = Custodian {
+                        store: &s,
+                        public: public_key(&owner),
+                    };
+                    let id = Sandbox::new();
+                    let i = store(&h, &id);
+                    let o = Coordinator { store: &i };
+                    let zero = c.genesis().unwrap();
+                    let (_, pin) = o
+                        .prepare(&h, &c, zero, &w, 15, (&case.root, &owner))
+                        .unwrap();
+                    let pending = Pending {
+                        prior: zero,
+                        wire: &w,
+                        intent_pin: pin,
+                    };
+                    for path in [s.slot(1), h.slot(1)] {
+                        let mut f = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&path)
+                            .unwrap();
+                        f.write_all(b"partial").unwrap();
+                        f.sync_all().unwrap();
+                        assert!(o
+                            .finish_intent(&h, &c, pending, 15, (&case.root, &owner))
+                            .is_err());
+                        assert_eq!(fs::read(&path).unwrap(), b"partial");
+                        // Test setup only; no recovery function deletes evidence.
+                        fs::remove_file(path).unwrap();
+                    }
+                    case.empty();
+                }
+                #[test]
+                fn competing_intent_recovery_has_one_winner() {
+                    let case = Case::new();
+                    let dir = Sandbox::new();
+                    let (h, _, w) = init(&case, &dir);
+                    let cd = Sandbox::new();
+                    let s = store(&h, &cd);
+                    let owner = issuer();
+                    let c = Custodian {
+                        store: &s,
+                        public: public_key(&owner),
+                    };
+                    let id = Sandbox::new();
+                    let i = store(&h, &id);
+                    let o = Coordinator { store: &i };
+                    let zero = c.genesis().unwrap();
+                    let (_, pin) = o
+                        .prepare(&h, &c, zero, &w, 15, (&case.root, &owner))
+                        .unwrap();
+                    let pending = Pending {
+                        prior: zero,
+                        wire: &w,
+                        intent_pin: pin,
+                    };
+                    let wins = std::thread::scope(|t| {
+                        let x =
+                            t.spawn(|| o.finish_intent(&h, &c, pending, 15, (&case.root, &owner)));
+                        let y =
+                            t.spawn(|| o.finish_intent(&h, &c, pending, 15, (&case.root, &owner)));
+                        [x.join().unwrap(), y.join().unwrap()]
+                    })
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .collect::<Vec<_>>();
+                    assert_eq!(wins.len(), 1);
+                    assert!(o.verify(&h, &c, wins[0]).is_ok());
                     case.empty();
                 }
             }

@@ -2,9 +2,9 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.6 |
+| Internal document revision | rev.7 |
 | External document version | 0.1 (draft) |
-| Last edited | 2026-12-10T10:03:21+00:00 |
+| Last edited | 2026-12-10T10:06:55+00:00 |
 | Status | Synthetic qualification only |
 
 Vault owns workload approval, policy, destination-bound delivery and its existing grant ledger. Keyring owns device key handles, provider assurance and low-level operation reservation. This proposed handoff is not the Vault Secure Environment wire format and does not modify Vault. Review reference: Vault draft PR #16, 2882c1204f27242da0aaeac7e98926660e05e23d (provider, policy and single-use grant modules); separate Vault PR #27, e93e3e05f9eeb6218d32a6eeaa05641c59dbc497, concerns synthetic database reservation, not this ticket.
@@ -32,3 +32,7 @@ A distinct custodian Ed25519 key authenticates each consecutive root-signed stat
 ## Coordinated issuer-status publication and explicit receipt recovery
 
 The synthetic coordinator requires a third distinct pinned directory for custodian-signed immutable intents. Intent body: ASCII goreecloud/trust/issuer-status-intent/v1 plus NUL, consecutive sequence u64 BE, root public key, initial signed status hash, prior receipt hash, prior history head, exact predicted next signed history record hash (32 bytes each), followed by 64-byte custodian signature. Intent is exclusively created, synchronized and read back before history publication. All corresponding intents, history and receipts must authenticate against the exact expected head/receipt before coordinated admission. Explicit forward-only receipt completion requires the externally retained exact intent hash, prior receipt pin, exact already-published authenticated next history head and custodian signer. It cannot overwrite a partial receipt, complete an intent-only or partial history, infer a trusted pin, or undo a revocation. No automatic recovery, global admission/update lock, physical crash guarantee, atomic cross-directory transaction, independent external pin storage or joint rollback protection. Earlier private paths remain available for negative tests. Vault does not implement this coordination gate. No real key operations.
+
+## Explicit intent-only recovery
+
+The coordinated fixture now supports forward-only completion when an intact, authenticated intent exists but both next history and receipt slots are absent. The caller provides exact previously retained intent hash, prior receipt/head pin, original complete root-signed status wire, both authorized signing keys and modeled current time. Reconstruct and authenticate the prior histories, verify exact intent inventory and prefix, re-derive the predicted next signed history hash, recheck transition and freshness, and require the precise signed intent before exclusive history publication and receipt completion. No new wire format. A substituted (even correctly root-signed) snapshot, wrong signer or hash, expired candidate, stale prior pin, partial next record/receipt or duplicate recovery is denied. An already complete history uses the separate receipt-only recovery path. Expired intent-only publication stays blocked; there is no automatic abort, replacement, lease extension or deletion of evidence. No independently durable external pin, physical crash guarantee, global admission/update lock, operational time, live root, or real provider. All code remains test-only.
