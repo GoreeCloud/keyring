@@ -1,0 +1,31 @@
+name: TPM service qualification
+on:
+  pull_request:
+    paths: ["qualification/tpm-service/**", "qualification/counter-service/**", "qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-service.yml"]
+  push:
+    branches: [main]
+    paths: ["qualification/tpm-service/**", "qualification/counter-service/**", "qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-service.yml"]
+permissions:
+  contents: read
+jobs:
+  tpm-service:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: qualification/tpm-service
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends swtpm swtpm-tools libtss2-dev pkg-config
+      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.99.1 fmt -- --check
+      - run: cargo +1.99.1 fetch --locked
+      - run: cargo +1.99.1 test --locked --offline -- --show-output
+      - run: cargo +1.99.1 clippy --locked --offline --all-targets -- -D warnings
+      - run: cargo +1.99.1 build --locked --offline
+      - run: cargo +1.99.1 build --locked
+        working-directory: qualification/counter-service
+      - name: Test with different real users
+        run: sudo timeout 120 python3 -I ../counter-service/test_users.py ../counter-service/target/debug/counter-service target/debug/tpm-counter-service

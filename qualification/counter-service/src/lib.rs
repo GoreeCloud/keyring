@@ -23,6 +23,8 @@ pub enum Fault {
     Refused(Refusal),
     /// The write limit is reached. Nothing changed.
     Exhausted,
+    /// The change could not be made. Nothing changed, and it may work later.
+    NotDone,
     /// No trustworthy answer. The change may or may not have happened.
     Unavailable,
 }
@@ -44,9 +46,9 @@ pub trait Counter {
         current: Mark,
         next: Mark,
     ) -> Result<(), Fault>;
-    fn stores(&self, owner: u64) -> usize;
+    fn stores(&mut self, owner: u64) -> Result<usize, Fault>;
     /// Changes left and whether to warn, or `None` if it does not wear out.
-    fn wear(&self) -> Option<(u64, bool)>;
+    fn wear(&mut self) -> Result<Option<(u64, bool)>, Fault>;
 }
 
 /// In memory only: everything is forgotten when the service stops.
@@ -69,12 +71,12 @@ impl Counter for CounterModel {
         Ok(CounterModel::advance(self, owner, store, current, next)?)
     }
 
-    fn stores(&self, owner: u64) -> usize {
-        self.entries().filter(|(_, e)| e.owner == owner).count()
+    fn stores(&mut self, owner: u64) -> Result<usize, Fault> {
+        Ok(self.entries().filter(|(_, e)| e.owner == owner).count())
     }
 
-    fn wear(&self) -> Option<(u64, bool)> {
-        None
+    fn wear(&mut self) -> Result<Option<(u64, bool)>, Fault> {
+        Ok(None)
     }
 }
 

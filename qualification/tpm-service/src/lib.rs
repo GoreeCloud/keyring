@@ -1,0 +1,194 @@
+//! The counter service with the TPM counter behind it.
+//!
+//! After an unclear TPM write the counter refuses everything until it is opened
+//! again, because only the TPM knows what happened. This module opens it again
+//! before the next request is answered, so no later question can be answered
+//! with a state that then changes.
+//!
+//! Qualification only, against a simulated TPM.
+#![forbid(unsafe_code)]
+
+use keyring_core::generation::{Mark, StoreLabel};
+use keyring_counter_service::{Counter, Fault};
+use keyring_tpm_counter_qualification::ledger::{Ledger, LedgerError, WriteLimit};
+use keyring_tpm_counter_qualification::tpm::TpmCell;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// A number for tests. A real one must be chosen so that nothing else uses it.
+const INDEX: u32 = 0x0180_4743;
+
+pub struct TpmCounter {
+    folder: PathBuf,
+    port: u16,
+    limit: WriteLimit,
+    ledger: Option<Ledger<TpmCell>>,
+    /// The last trouble reported, so that one fault does not fill the log.
+    told: String,
+}
+
+fn failed(what: &'static str) -> impl Fn(io::Error) -> String {
+    move |error| format!("{what}: {error}")
+}
+
+/// What a person who runs the service should know.
+fn explain(error: LedgerError) -> String {
+    match error {
+        LedgerError::StateMissing => {
+            "The counter's files are older than the TPM says, damaged or missing. They may have \
+             been restored from a backup. Nothing was changed."
+        }
+        LedgerError::CellMissing => {
+            "The TPM does not hold this counter. It may have been cleared or replaced. Nothing \
+             was changed."
+        }
+        LedgerError::AlreadySetUp => "There is a counter already. Nothing was changed.",
+        LedgerError::InUse => "Another service uses this counter.",
+        _ => "The TPM or the disk does not answer.",
+    }
+    .into()
+}
+
+/// The folder and everything in it must be out of other users' reach: whoever
+/// has the secret can write to the TPM's value.
+fn check(folder: &Path) -> Result<(), String> {
+    let found = fs::symlink_metadata(folder).map_err(failed("The counter's folder"))?;
+    let mine = found.uid() == rustix::process::geteuid().as_raw();
+    if !found.is_dir() || !mine || found.mode() & 0o077 != 0 {
+        return Err("Only the service may have access to the counter's folder.".into());
+    }
+    Ok(())
+}
+
+fn cell(folder: &Path, port: u16) -> Result<TpmCell, String> {
+    let mut secret = [0; 32];
+    let mut file =
+        File::open(folder.join("secret")).map_err(failed("The counter's secret is missing"))?;
+    file.read_exact(&mut secret)
+        .map_err(failed("The counter's secret is damaged"))?;
+    let address = format!("swtpm:host=127.0.0.1,port={port}");
+    TpmCell::simulated(&address, INDEX, &secret).map_err(|_| "The TPM does not answer.".into())
+}
+
+impl TpmCounter {
+    /// Make the counter once. If it is interrupted it can simply be repeated.
+    pub fn set_up(home: &Path, port: u16, limit: WriteLimit) -> Result<(), String> {
+        let folder = home.join("counter");
+        match DirBuilder::new().mode(0o700).create(&folder) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(failed("The counter's folder cannot be made")(error));
+            }
+            _ => check(&folder)?,
+        }
+        let path = folder.join("secret");
+        if !path
+            .try_exists()
+            .map_err(failed("The counter's folder cannot be read"))?
+        {
+            let mut secret = [0; 32];
+            let next = folder.join("secret.next");
+            let mut write = || {
+                File::open("/dev/urandom")?.read_exact(&mut secret)?;
+                let _ = fs::remove_file(&next);
+                let mut options = OpenOptions::new();
+                let mut file = options
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&next)?;
+                file.write_all(&secret)?;
+                file.sync_all()?;
+                fs::rename(&next, &path)?;
+                File::open(&folder)?.sync_all()
+            };
+            write().map_err(failed("The counter's secret cannot be made"))?;
+        }
+        let mut cell = cell(&folder, port)?;
+        // It may be there from an earlier try. If it is somebody else's, the
+        // secret does not fit and the next step fails.
+        let _ = cell.create();
+        Ledger::set_up(&folder, cell, limit)
+            .map(drop)
+            .map_err(explain)
+    }
+
+    pub fn open(home: &Path, port: u16, limit: WriteLimit) -> Result<Self, String> {
+        let folder = home.join("counter");
+        check(&folder)?;
+        let mut counter = Self {
+            folder,
+            port,
+            limit,
+            ledger: None,
+            told: String::new(),
+        };
+        counter.reopen()?;
+        Ok(counter)
+    }
+
+    fn reopen(&mut self) -> Result<(), String> {
+        let cell = cell(&self.folder, self.port)?;
+        self.ledger = Some(Ledger::open(&self.folder, cell, self.limit).map_err(explain)?);
+        Ok(())
+    }
+
+    fn with<T>(
+        &mut self,
+        act: impl FnOnce(&mut Ledger<TpmCell>) -> Result<T, LedgerError>,
+    ) -> Result<T, Fault> {
+        if self.ledger.is_none() {
+            if let Err(message) = self.reopen() {
+                if self.told != message {
+                    eprintln!("{message}");
+                    self.told = message;
+                }
+                return Err(Fault::Unavailable);
+            }
+            self.told.clear();
+        }
+        let ledger = self.ledger.as_mut().ok_or(Fault::Unavailable)?;
+        act(ledger).map_err(|error| match error {
+            LedgerError::Refused(refusal) => Fault::Refused(refusal),
+            LedgerError::LimitReached => Fault::Exhausted,
+            LedgerError::NothingChanged => Fault::NotDone,
+            // Only opening it again can tell what is true now.
+            _ => {
+                self.ledger = None;
+                Fault::Unavailable
+            }
+        })
+    }
+}
+
+impl Counter for TpmCounter {
+    fn read(&mut self, owner: u64, store: StoreLabel) -> Result<Mark, Fault> {
+        self.with(|ledger| ledger.read(owner, store))
+    }
+
+    fn register(&mut self, owner: u64, store: StoreLabel, first: Mark) -> Result<(), Fault> {
+        self.with(|ledger| ledger.register(owner, store, first))
+    }
+
+    fn advance(
+        &mut self,
+        owner: u64,
+        store: StoreLabel,
+        current: Mark,
+        next: Mark,
+    ) -> Result<(), Fault> {
+        self.with(|ledger| ledger.advance(owner, store, current, next))
+    }
+
+    fn stores(&mut self, owner: u64) -> Result<usize, Fault> {
+        self.with(|ledger| Ok(ledger.stores(owner)))
+    }
+
+    fn wear(&mut self) -> Result<Option<(u64, bool)>, Fault> {
+        self.with(|ledger| {
+            let wear = ledger.wear();
+            Ok(Some((wear.left, wear.warn)))
+        })
+    }
+}

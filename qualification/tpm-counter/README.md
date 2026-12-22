@@ -48,9 +48,9 @@ If power fails during the first set-up, opening reports a missing TPM value. Run
 ## Limits
 
 - **TPM owner.** Whoever has the TPM owner's authority and the value's secret can remove the value and create it again with an old digest. A test shows this. Many systems leave the owner authority without a password.
-- **The secret** is a fixed test value here. Keeping it is not solved.
+- **The secret** is a fixed test value here. The [service](../tpm-service/README.md) makes a random one and keeps it in a private file.
 - **Firmware TPMs** keep their data in the motherboard's flash. Their resistance to physical rollback depends on the maker and model.
-- **The caller** is a plain number, not an authenticated identity.
+- **The caller** is a plain number here. The service gets it from the Linux kernel.
 - **Losing the TPM** makes chambers refuse to open until a person deliberately restores a backup. Backups must exist before a real TPM is used.
 - Simulated power cuts say nothing certain about real hardware.
 

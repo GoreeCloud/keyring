@@ -31,7 +31,8 @@ pub enum Answer {
     Full,
     /// The write limit is reached. Nothing changed.
     Exhausted,
-    /// Too many changes in a short time. Nothing changed; try again later.
+    /// Too many changes in a short time, or the change could not be made just
+    /// now. Nothing changed; try again later.
     Later,
     /// It is unclear whether the change happened.
     Unavailable,

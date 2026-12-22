@@ -2,14 +2,15 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.3 |
-| Last edited | 2026-12-22T19:06:33+00:00 |
+| Internal document revision | rev.4 |
+| Last edited | 2026-12-22T19:33:47+00:00 |
 | External document version | Not assigned |
 
 There is no release, package or deployment. Everything below uses synthetic data or a simulated TPM.
 
 ## 2026-12-22
 
+- Joined the counter service with the TPM counter, in a simulated TPM. It recovers from a failing TPM without a restart. Found that a real TPM must only be used through its resource manager.
 - Added a test-only local service for the counter. It tells users apart with the kernel's help, takes requests in strict order and limits how fast changes can be made.
 - Decided that a hosted server only stores sealed chamber files and never opens them, so it needs no counter.
 - Added the six standard project records in `docs/`.

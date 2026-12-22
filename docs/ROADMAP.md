@@ -2,8 +2,8 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.3 |
-| Last edited | 2026-12-22T19:06:33+00:00 |
+| Internal document revision | rev.4 |
+| Last edited | 2026-12-22T19:33:47+00:00 |
 | External document version | Not assigned |
 
 No dates are promised. A stage is done only when its gate is met with evidence.
@@ -11,7 +11,7 @@ No dates are promised. A stage is done only when its gate is met with evidence.
 | Stage | Work | Gate | State |
 | --- | --- | --- | --- |
 | 1 | Security boundary, rules, synthetic tests | Threat model reviewed; exact sources and licenses recorded | In progress |
-| 2 | Local daemon, encrypted store, Secret Service, command line | Callers authenticated; refusals and offline use tested | Test service for the counter; tells users apart |
+| 2 | Local daemon, encrypted store, Secret Service, command line | Callers authenticated; refusals and offline use tested | Test service for the counter; tells users apart, and works with a simulated TPM |
 | 3 | Self-hosted service and web interface | Isolated installation, scoped enrollment, TLS and backup tested | Not started |
 | 4 | TPM, PKCS#11, attestation | Tests pass on a real and a simulated TPM; update recovery tested | Counter tested in a simulated TPM |
 | 5 | Linux and Android apps, then others | GoreeCloud UI, accessibility and device tests pass | Not started |
@@ -23,5 +23,5 @@ No dates are promised. A stage is done only when its gate is met with evidence.
 
 1. Decide how phones and other personal devices without a TPM keep a counter, and how several devices share one chamber.
 2. Decide who holds the TPM's secret, and how a lost TPM is recovered.
-3. Join the counter service with the TPM counter, in a simulated TPM.
+3. Install and remove the counter service in a throwaway virtual machine, with its own user and a sandbox.
 4. Show the counter's write warning to a person.

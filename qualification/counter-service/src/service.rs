@@ -70,13 +70,16 @@ impl<C: Counter> Service<C> {
                 Err(fault) => refusal(fault),
             },
             Request::Wear => match self.counter.wear() {
-                Some((left, warn)) => Answer::Wear(left, warn),
-                None => Answer::DoesNotWear,
+                Ok(Some((left, warn))) => Answer::Wear(left, warn),
+                Ok(None) => Answer::DoesNotWear,
+                Err(fault) => refusal(fault),
             },
             Request::Register(store, first) => {
                 let known = self.counter.read(owner, store).is_ok();
-                if !known && self.counter.stores(owner) >= self.policy.stores_per_user {
-                    return Answer::Full;
+                match self.counter.stores(owner) {
+                    Err(fault) => return refusal(fault),
+                    Ok(n) if !known && n >= self.policy.stores_per_user => return Answer::Full,
+                    Ok(_) => {}
                 }
                 self.change(user, now, |c| c.register(owner, store, first))
             }
@@ -111,7 +114,7 @@ impl<C: Counter> Service<C> {
         }
         let outcome = act(&mut self.counter);
         // Only what may have worn the hardware is counted.
-        if matches!(outcome, Ok(()) | Err(Fault::Unavailable)) {
+        if matches!(outcome, Ok(()) | Err(Fault::Unavailable | Fault::NotDone)) {
             allowance.left -= 1;
         }
         match outcome {
@@ -129,6 +132,7 @@ fn refusal(fault: Fault) -> Answer {
         Fault::Refused(Refusal::Conflict) => Answer::Conflict,
         Fault::Refused(Refusal::Full) => Answer::Full,
         Fault::Exhausted => Answer::Exhausted,
+        Fault::NotDone => Answer::Later,
         Fault::Unavailable => Answer::Unavailable,
     }
 }
