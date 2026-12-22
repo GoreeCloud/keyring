@@ -1,0 +1,198 @@
+//! The ledger against a cell that fails in every way a TPM link can.
+use keyring_core::generation::{Mark, StoreLabel};
+use keyring_tpm_counter_qualification::ledger::{Ledger, LedgerError};
+use keyring_tpm_counter_qualification::{Cell, CellError, Digest};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// The write is lost.
+    Dropped,
+    /// The write happens, but the reply is lost.
+    ReplyLost,
+    /// As above, and nothing can be read afterwards either.
+    DroppedThenSilent,
+    ReplyLostThenSilent,
+}
+
+struct State {
+    value: Option<Digest>,
+    fault: Fault,
+    silent: bool,
+}
+
+#[derive(Clone)]
+struct Fake(Rc<RefCell<State>>);
+
+impl Cell for Fake {
+    fn read(&mut self) -> Result<Digest, CellError> {
+        let state = self.0.borrow();
+        if state.silent {
+            return Err(CellError::Unavailable);
+        }
+        state.value.ok_or(CellError::Missing)
+    }
+
+    fn write(&mut self, value: &Digest) -> Result<(), CellError> {
+        let mut state = self.0.borrow_mut();
+        let fault = state.fault;
+        if !matches!(fault, Fault::Dropped | Fault::DroppedThenSilent) {
+            state.value = Some(*value);
+        }
+        state.silent = matches!(fault, Fault::DroppedThenSilent | Fault::ReplyLostThenSilent);
+        match fault {
+            Fault::None => Ok(()),
+            _ => Err(CellError::Unavailable),
+        }
+    }
+}
+
+struct Setup {
+    dir: PathBuf,
+    cell: Fake,
+}
+
+impl Setup {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("keyring-cell-{}-{name}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cell = Fake(Rc::new(RefCell::new(State {
+            value: None,
+            fault: Fault::None,
+            silent: false,
+        })));
+        Self { dir, cell }
+    }
+
+    fn open(&self) -> Result<Ledger<Fake>, LedgerError> {
+        Ledger::open(&self.dir, self.cell.clone())
+    }
+
+    fn states(&self) -> usize {
+        let names = std::fs::read_dir(&self.dir).unwrap();
+        names
+            .filter(|e| e.as_ref().unwrap().file_name() != "lock")
+            .count()
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const STORE: StoreLabel = StoreLabel([7; 16]);
+
+fn mark(n: u8) -> Mark {
+    Mark {
+        generation: n.into(),
+        save: [n; 24],
+    }
+}
+
+fn error<T>(result: Result<T, LedgerError>) -> LedgerError {
+    result.err().expect("expected a refusal")
+}
+
+#[test]
+fn every_failed_write_is_resolved_or_reported_as_unclear() {
+    for (n, fault, answer, happened) in [
+        (0, Fault::Dropped, Err(LedgerError::NothingChanged), false),
+        (1, Fault::ReplyLost, Ok(()), true),
+        (
+            2,
+            Fault::DroppedThenSilent,
+            Err(LedgerError::Unavailable),
+            false,
+        ),
+        (
+            3,
+            Fault::ReplyLostThenSilent,
+            Err(LedgerError::Unavailable),
+            true,
+        ),
+    ] {
+        let setup = Setup::new(&format!("fault-{n}"));
+        let mut ledger = Ledger::set_up(&setup.dir, setup.cell.clone()).unwrap();
+        ledger.register(1, STORE, mark(1)).unwrap();
+        setup.cell.0.borrow_mut().fault = fault;
+        assert_eq!(ledger.prepare(1, STORE, mark(1), mark(2)), answer, "{n}");
+        {
+            let mut state = setup.cell.0.borrow_mut();
+            state.fault = Fault::None;
+            state.silent = false;
+        }
+        if answer == Err(LedgerError::Unavailable) {
+            // Unclear: refuse everything, even reading, until reopened.
+            assert_eq!(error(ledger.read(1, STORE)), LedgerError::Unavailable);
+            let more = ledger.settle(1, STORE, mark(1));
+            assert_eq!(error(more), LedgerError::Unavailable);
+        } else {
+            let pending = ledger.read(1, STORE).unwrap().pending;
+            assert_eq!(pending.is_some(), happened, "{n}");
+        }
+        drop(ledger);
+        let mut ledger = setup.open().unwrap();
+        let position = ledger.read(1, STORE).unwrap();
+        assert_eq!(position.pending, happened.then(|| mark(2)), "{n}");
+        assert_eq!(setup.states(), 1, "{n}: only the current state remains");
+        ledger.settle(1, STORE, mark(1)).unwrap();
+    }
+}
+
+#[test]
+fn a_change_behind_our_back_stops_the_ledger() {
+    let setup = Setup::new("behind");
+    let mut ledger = Ledger::set_up(&setup.dir, setup.cell.clone()).unwrap();
+    ledger.register(1, STORE, mark(1)).unwrap();
+    setup.cell.0.borrow_mut().value = Some([9; 32]);
+    let refused = ledger.prepare(1, STORE, mark(1), mark(2));
+    assert_eq!(error(refused), LedgerError::Unavailable);
+    assert_eq!(
+        setup.cell.0.borrow().value,
+        Some([9; 32]),
+        "not overwritten"
+    );
+    drop(ledger);
+    assert_eq!(error(setup.open()), LedgerError::StateMissing);
+}
+
+#[test]
+fn setting_up_never_replaces_anything() {
+    let setup = Setup::new("setup");
+    assert_eq!(error(setup.open()), LedgerError::CellMissing);
+    drop(Ledger::set_up(&setup.dir, setup.cell.clone()).unwrap());
+    let again = Ledger::set_up(&setup.dir, setup.cell.clone());
+    assert_eq!(error(again), LedgerError::AlreadySetUp);
+
+    // Files without a cell, and a cell without files.
+    let value = setup.cell.0.borrow_mut().value.take();
+    let files_only = Ledger::set_up(&setup.dir, setup.cell.clone());
+    assert_eq!(error(files_only), LedgerError::AlreadySetUp);
+    setup.cell.0.borrow_mut().value = value;
+    let empty = Setup::new("setup-empty");
+    let cell_only = Ledger::set_up(&empty.dir, setup.cell.clone());
+    assert_eq!(error(cell_only), LedgerError::AlreadySetUp);
+    setup.cell.0.borrow_mut().silent = true;
+    let no_answer = Ledger::set_up(&empty.dir, setup.cell.clone());
+    assert_eq!(error(no_answer), LedgerError::AlreadySetUp);
+}
+
+/// The disk fails while the new state is written, before the cell changes.
+#[test]
+fn a_disk_failure_changes_nothing() {
+    let setup = Setup::new("disk");
+    let mut ledger = Ledger::set_up(&setup.dir, setup.cell.clone()).unwrap();
+    ledger.register(1, STORE, mark(1)).unwrap();
+    let before = setup.cell.0.borrow().value;
+    std::fs::create_dir(setup.dir.join("partial")).unwrap();
+    let refused = ledger.prepare(1, STORE, mark(1), mark(2));
+    assert_eq!(error(refused), LedgerError::NothingChanged);
+    assert_eq!(setup.cell.0.borrow().value, before);
+    std::fs::remove_dir(setup.dir.join("partial")).unwrap();
+    ledger.prepare(1, STORE, mark(1), mark(2)).unwrap();
+}

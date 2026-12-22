@@ -39,13 +39,15 @@ pub enum Refusal {
     Full,
 }
 
-struct Entry {
-    owner: u64,
-    position: Position,
+/// One store as recorded, for keeping the model somewhere else.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub owner: u64,
+    pub position: Position,
 }
 
 /// In-memory rules only. Every refusal leaves the position unchanged.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CounterModel {
     entries: BTreeMap<StoreLabel, Entry>,
 }
@@ -53,6 +55,36 @@ pub struct CounterModel {
 impl CounterModel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Every store in label order. Names owners, so it is for storage only.
+    pub fn entries(&self) -> impl Iterator<Item = (StoreLabel, Entry)> + '_ {
+        self.entries.iter().map(|(label, entry)| (*label, *entry))
+    }
+
+    /// Rebuild a model from stored entries. The caller must already know that
+    /// they are authentic and current; this checks only that they make sense.
+    pub fn from_entries(
+        entries: impl IntoIterator<Item = (StoreLabel, Entry)>,
+    ) -> Result<Self, Refusal> {
+        let mut model = Self::new();
+        for (label, entry) in entries {
+            let Position { current, pending } = entry.position;
+            let follows = match pending {
+                Some(next) => current.generation.checked_add(1) == Some(next.generation),
+                None => true,
+            };
+            if current.generation == 0 || !follows {
+                return Err(Refusal::Conflict);
+            }
+            if model.entries.len() >= MAX_STORES {
+                return Err(Refusal::Full);
+            }
+            if model.entries.insert(label, entry).is_some() {
+                return Err(Refusal::AlreadyRegistered);
+            }
+        }
+        Ok(model)
     }
 
     /// `caller` is a synthetic label, not an authenticated identity.
@@ -239,5 +271,29 @@ mod tests {
             model.prepare(VAULT, first, last, mark(0, 2)),
             Err(Refusal::Conflict)
         );
+    }
+
+    #[test]
+    fn stored_entries_rebuild_the_same_model_or_are_refused() {
+        let (a, b) = (StoreLabel([1; 16]), StoreLabel([2; 16]));
+        let mut model = CounterModel::new();
+        model.register(VAULT, a, mark(1, 1)).unwrap();
+        model.register(2, b, mark(1, 5)).unwrap();
+        model.prepare(VAULT, a, mark(1, 1), mark(2, 2)).unwrap();
+        let entries: Vec<_> = model.entries().collect();
+        let mut again = CounterModel::from_entries(entries.clone()).unwrap();
+        assert!(again.entries().eq(entries.iter().copied()));
+        again.settle(VAULT, a, mark(2, 2)).unwrap();
+        assert_eq!(again.read(VAULT, b), Err(Refusal::NotOwner));
+
+        let refused = |change: fn(&mut Vec<(StoreLabel, Entry)>)| {
+            let mut entries = entries.clone();
+            change(&mut entries);
+            CounterModel::from_entries(entries).is_err()
+        };
+        assert!(refused(|e| e.push(e[0])));
+        assert!(refused(|e| e[1].1.position.current.generation = 0));
+        assert!(refused(|e| e[0].1.position.pending = Some(mark(3, 2))));
+        assert!(refused(|e| e[0].1.position.pending = Some(mark(1, 2))));
     }
 }

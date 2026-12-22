@@ -1,6 +1,6 @@
 # Trusted generation counter
 
-Status: rules and in-memory model only (`src/generation.rs`). There is no durable or rollback-resistant counter yet, and no caller is authenticated. Do not rely on it to protect real data.
+Status: rules and in-memory model (`src/generation.rs`), plus a simulated TPM qualification. There is no durable or rollback-resistant counter for real use yet, and no caller is authenticated. Do not rely on it to protect real data.
 
 ## Why it exists
 
@@ -17,6 +17,10 @@ A mark is a generation number and a random save label. For each store the counte
 | `settle(landed)` | `landed` is the current or the pending mark | `landed` is current, nothing is pending |
 
 Every other call is refused and changes nothing. `tests/fixtures/counter-contract-v1.txt` lists the shared cases. Vault runs the same file; change both together, under a new version.
+
+## Simulated TPM
+
+[A separate qualification crate](../qualification/tpm-counter/README.md) keeps these rules in a simulated TPM. It resists restored files, but each Vault save costs two TPM writes, and the industry minimum for a TPM's lifetime is small. It recommends a contract that needs one write per save. Nothing here has touched a real TPM.
 
 ## Before a real counter
 

@@ -1,0 +1,161 @@
+//! The cell in a TPM: one 32-byte ordinary NV index.
+//!
+//! Reads and writes use an HMAC session keyed by the index's own secret, so the
+//! secret is not sent and a forged answer is refused. Creating and removing the
+//! index needs the TPM owner's authority, which this module does not protect.
+
+use crate::{Cell, CellError, Digest};
+use std::str::FromStr;
+use tss_esapi::attributes::{NvIndexAttributesBuilder, SessionAttributesBuilder};
+use tss_esapi::constants::SessionType;
+use tss_esapi::handles::{NvIndexHandle, NvIndexTpmHandle, TpmHandle};
+use tss_esapi::interface_types::algorithm::HashingAlgorithm;
+use tss_esapi::interface_types::resource_handles::{NvAuth, Provision};
+use tss_esapi::interface_types::session_handles::AuthSession;
+use tss_esapi::structures::{Auth, MaxNvBuffer, NvPublicBuilder, SymmetricDefinition};
+use tss_esapi::{Context, TctiNameConf};
+
+const SIZE: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectError {
+    /// This code has only been tested against a simulator on this machine.
+    NotASimulator,
+    Unavailable,
+}
+
+pub struct TpmCell {
+    context: Context,
+    index: NvIndexTpmHandle,
+    auth: Auth,
+}
+
+fn unavailable<E>(_: E) -> CellError {
+    CellError::Unavailable
+}
+
+impl TpmCell {
+    /// Only a simulator address is accepted. A real TPM needs a review first.
+    pub fn simulated(address: &str, index: u32, secret: &[u8; 32]) -> Result<Self, ConnectError> {
+        if !address.starts_with("swtpm:host=127.0.0.1,") {
+            return Err(ConnectError::NotASimulator);
+        }
+        let connect = || -> tss_esapi::Result<Self> {
+            Ok(Self {
+                context: Context::new(TctiNameConf::from_str(address)?)?,
+                index: NvIndexTpmHandle::new(index)?,
+                auth: Auth::try_from(secret.to_vec())?,
+            })
+        };
+        connect().map_err(|_| ConnectError::Unavailable)
+    }
+
+    /// Create the index. Fails if it exists; never replaces one.
+    pub fn create(&mut self) -> Result<(), CellError> {
+        let attributes = NvIndexAttributesBuilder::new()
+            .with_auth_read(true)
+            .with_auth_write(true)
+            // A random 32-byte secret needs no lockout, and must not cause one.
+            .with_no_da(true)
+            .build()
+            .map_err(unavailable)?;
+        let public = NvPublicBuilder::new()
+            .with_nv_index(self.index)
+            .with_index_name_algorithm(HashingAlgorithm::Sha256)
+            .with_index_attributes(attributes)
+            .with_data_area_size(SIZE)
+            .build()
+            .map_err(unavailable)?;
+        let auth = self.auth.clone();
+        self.context
+            .execute_with_session(Some(AuthSession::Password), |context| {
+                context.nv_define_space(Provision::Owner, Some(auth), public)
+            })
+            .map(drop)
+            .map_err(unavailable)
+    }
+
+    fn handle(&mut self) -> Result<NvIndexHandle, CellError> {
+        let present = self
+            .context
+            .execute_without_session(|context| {
+                context.get_capability(
+                    tss_esapi::constants::CapabilityType::Handles,
+                    self.index.into(),
+                    1,
+                )
+            })
+            .map_err(unavailable)?;
+        let tss_esapi::structures::CapabilityData::Handles(list) = present.0 else {
+            return Err(CellError::Unavailable);
+        };
+        let wanted = TpmHandle::from(self.index);
+        if !list.into_inner().contains(&wanted) {
+            return Err(CellError::Missing);
+        }
+        let object = self
+            .context
+            .execute_without_session(|context| context.tr_from_tpm_public(wanted))
+            .map_err(unavailable)?;
+        self.context
+            .tr_set_auth(object, self.auth.clone())
+            .map_err(unavailable)?;
+        Ok(object.into())
+    }
+
+    fn with_session<T>(
+        &mut self,
+        run: impl FnOnce(&mut Context) -> tss_esapi::Result<T>,
+    ) -> Result<T, CellError> {
+        let session = self
+            .context
+            .execute_without_session(|context| {
+                context.start_auth_session(
+                    None,
+                    None,
+                    None,
+                    SessionType::Hmac,
+                    SymmetricDefinition::AES_128_CFB,
+                    HashingAlgorithm::Sha256,
+                )
+            })
+            .map_err(unavailable)?
+            .ok_or(CellError::Unavailable)?;
+        // The session ends with the command, so none is left behind.
+        let (attributes, mask) = SessionAttributesBuilder::new()
+            .with_continue_session(false)
+            .build();
+        let result = self
+            .context
+            .tr_sess_set_attributes(session, attributes, mask)
+            .and_then(|()| self.context.execute_with_session(Some(session), run));
+        if result.is_err() {
+            let handle = tss_esapi::handles::SessionHandle::from(session);
+            let _ = self.context.flush_context(handle.into());
+        }
+        result.map_err(unavailable)
+    }
+}
+
+impl Cell for TpmCell {
+    fn read(&mut self) -> Result<Digest, CellError> {
+        let handle = self.handle()?;
+        let (public, _) = self
+            .context
+            .execute_without_session(|context| context.nv_read_public(handle))
+            .map_err(unavailable)?;
+        if !public.attributes().written() {
+            return Err(CellError::Missing);
+        }
+        let value = self.with_session(|context| {
+            context.nv_read(NvAuth::NvIndex(handle), handle, SIZE as u16, 0)
+        })?;
+        value.as_slice().try_into().map_err(unavailable)
+    }
+
+    fn write(&mut self, value: &Digest) -> Result<(), CellError> {
+        let handle = self.handle()?;
+        let data = MaxNvBuffer::try_from(value.to_vec()).map_err(unavailable)?;
+        self.with_session(|context| context.nv_write(NvAuth::NvIndex(handle), handle, data, 0))
+    }
+}
