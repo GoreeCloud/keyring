@@ -20,7 +20,7 @@ import time
 
 assert os.geteuid() == 0, "this test needs root"
 assert os.environ.get("GC_THROWAWAY_MACHINE") == "yes", "read the first lines of this file"
-SETUP = pathlib.Path(__file__).resolve().parent / "setup.sh"
+SOURCE = pathlib.Path(__file__).resolve().parent
 PROGRAM, CLIENT = (pathlib.Path(word).resolve() for word in sys.argv[1:3])
 STATE = pathlib.Path("/var/lib/gc-counter")
 INSTALLED = pathlib.Path("/usr/local/lib/gc-counter/gc-counter")
@@ -37,8 +37,11 @@ def run(*words, ok=True, **options):
     return done.stdout.strip()
 
 
+START = time.monotonic()
+
+
 def step(text):
-    print(f"-- {text}", flush=True)
+    print(f"{time.monotonic() - START:5.0f} s  {text}", flush=True)
 
 
 def setup(*words, ok=True):
@@ -55,6 +58,8 @@ def show(what):
 
 scratch = pathlib.Path(tempfile.mkdtemp(prefix="install-test-"))
 scratch.chmod(0o755)
+# Where other users can read it, unlike the folder that it came from.
+SETUP = shutil.copytree(SOURCE, scratch / "install") / "setup.sh"
 client = scratch / "ask"
 shutil.copy(CLIENT, client)
 client.chmod(0o755)
