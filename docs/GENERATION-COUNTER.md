@@ -17,7 +17,7 @@ A mark is a generation number and a random save label. For each store the counte
 
 Vault stores the new save beside the current one and then calls `advance`. That one change decides which save counts, so nothing is ever pending.
 
-Every other call is refused and changes nothing. `tests/fixtures/counter-contract-v2.txt` lists the shared cases. Vault runs the same file; change both together, under a new version.
+Every other call is refused and changes nothing. A counter that wears out also refuses both calls once it reaches its write limit, with an answer of its own, and `read` keeps working. The case file does not cover the limit. `tests/fixtures/counter-contract-v2.txt` lists the shared cases. Vault runs the same file; change both together, under a new version.
 
 ## Simulated TPM
 
