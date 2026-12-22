@@ -1,0 +1,16 @@
+[package]
+name = "keyring-tpm-counter-qualification"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+description = "Generation counter kept by a simulated TPM. Qualification only; not for a real TPM."
+
+# Standalone on purpose: the TPM libraries are not dependencies of Keyring.
+[workspace]
+
+[dependencies]
+gc-keyring = { path = "../.." }
+ring = "=0.17.14"
+tss-esapi = "=7.7.0"

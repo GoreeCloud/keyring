@@ -50,6 +50,31 @@ impl CounterModel {
         Self::default()
     }
 
+    /// Every store in label order. Names owners, so it is for storage only.
+    pub fn entries(&self) -> impl Iterator<Item = (StoreLabel, Entry)> + '_ {
+        self.entries.iter().map(|(label, entry)| (*label, *entry))
+    }
+
+    /// Rebuild a model from stored entries. The caller must already know that
+    /// they are authentic and current; this checks only that they make sense.
+    pub fn from_entries(
+        entries: impl IntoIterator<Item = (StoreLabel, Entry)>,
+    ) -> Result<Self, Refusal> {
+        let mut model = Self::new();
+        for (label, entry) in entries {
+            if entry.current.generation == 0 {
+                return Err(Refusal::Conflict);
+            }
+            if model.entries.len() >= MAX_STORES {
+                return Err(Refusal::Full);
+            }
+            if model.entries.insert(label, entry).is_some() {
+                return Err(Refusal::AlreadyRegistered);
+            }
+        }
+        Ok(model)
+    }
+
     /// `caller` is a synthetic label, not an authenticated identity.
     fn entry(&mut self, caller: u64, store: StoreLabel) -> Result<&mut Mark, Refusal> {
         let entry = self.entries.get_mut(&store).ok_or(Refusal::Unknown)?;
@@ -209,5 +234,34 @@ mod tests {
             model.advance(VAULT, first, last, mark(0, 2)),
             Err(Refusal::Conflict)
         );
+    }
+
+    #[test]
+    fn stored_entries_rebuild_the_same_model_or_are_refused() {
+        let (a, b) = (StoreLabel([1; 16]), StoreLabel([2; 16]));
+        let mut model = CounterModel::new();
+        model.register(VAULT, a, mark(1, 1)).unwrap();
+        model.register(2, b, mark(1, 5)).unwrap();
+        model.advance(VAULT, a, mark(1, 1), mark(2, 2)).unwrap();
+        let entries: Vec<_> = model.entries().collect();
+        let mut again = CounterModel::from_entries(entries.clone()).unwrap();
+        assert!(again.entries().eq(entries.iter().copied()));
+        again.advance(VAULT, a, mark(2, 2), mark(3, 3)).unwrap();
+        assert_eq!(again.read(VAULT, b), Err(Refusal::NotOwner));
+
+        let refused = |change: fn(&mut Vec<(StoreLabel, Entry)>)| {
+            let mut entries = entries.clone();
+            change(&mut entries);
+            CounterModel::from_entries(entries).is_err()
+        };
+        assert!(refused(|e| e.push(e[0])));
+        assert!(refused(|e| e[1].1.current.generation = 0));
+        let mut many = entries.clone();
+        many.extend((0..MAX_STORES as u64).map(|n| {
+            let mut label = [0xff; 16];
+            label[..8].copy_from_slice(&n.to_be_bytes());
+            (StoreLabel(label), entries[0].1)
+        }));
+        assert_eq!(CounterModel::from_entries(many).err(), Some(Refusal::Full));
     }
 }

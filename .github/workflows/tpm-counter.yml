@@ -1,0 +1,26 @@
+name: TPM counter qualification
+on:
+  pull_request:
+    paths: ["qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-counter.yml"]
+  push:
+    branches: [main]
+    paths: ["qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-counter.yml"]
+permissions:
+  contents: read
+jobs:
+  simulated-tpm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: qualification/tpm-counter
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends swtpm swtpm-tools tpm2-tools libtss2-dev pkg-config
+      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.99.1 fmt -- --check
+      - run: cargo +1.99.1 fetch --locked
+      - run: cargo +1.99.1 test --locked --offline -- --show-output
+      - run: cargo +1.99.1 clippy --locked --offline --all-targets -- -D warnings
