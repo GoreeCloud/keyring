@@ -261,6 +261,12 @@ impl<C: Cell> Ledger<C> {
         Ok(self.model.read(caller, store)?)
     }
 
+    /// How many stores belong to `caller`.
+    pub fn stores(&self, caller: u64) -> usize {
+        let entries = self.model.entries();
+        entries.filter(|(_, entry)| entry.owner == caller).count()
+    }
+
     /// How worn the cell is by this counter. Costs nothing to ask.
     pub fn wear(&self) -> Wear {
         Wear {

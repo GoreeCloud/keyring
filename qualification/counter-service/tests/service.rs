@@ -1,7 +1,7 @@
 //! One user talking to the real socket, and several users in the rules.
 //! `test_users.py` runs the program with different real users.
 
-use keyring_core::generation::{CounterModel, Mark, StoreLabel};
+use keyring_core::generation::{CounterModel, Mark, Refusal, StoreLabel};
 use keyring_counter_service::client::{Client, NoAnswer};
 use keyring_counter_service::server::{Server, PATIENCE, SOCKET};
 use keyring_counter_service::service::{Policy, Service};
@@ -207,11 +207,11 @@ impl Counter for Worn {
     fn advance(&mut self, _: u64, _: StoreLabel, _: Mark, _: Mark) -> Result<(), Fault> {
         Err(self.1)
     }
-    fn stores(&self, owner: u64) -> usize {
+    fn stores(&mut self, owner: u64) -> Result<usize, Fault> {
         self.0.stores(owner)
     }
-    fn wear(&self) -> Option<(u64, bool)> {
-        Some((5, true))
+    fn wear(&mut self) -> Result<Option<(u64, bool)>, Fault> {
+        Ok(Some((5, true)))
     }
 }
 
@@ -219,6 +219,7 @@ impl Counter for Worn {
 fn a_limit_and_an_unclear_outcome_are_passed_on() {
     for (fault, answer) in [
         (Fault::Exhausted, Answer::Exhausted),
+        (Fault::NotDone, Answer::Later),
         (Fault::Unavailable, Answer::Unavailable),
     ] {
         let folder = Folder::new();
@@ -233,6 +234,7 @@ fn a_limit_and_an_unclear_outcome_are_passed_on() {
     for (fault, last) in [
         (Fault::Exhausted, Answer::Exhausted),
         (Fault::Unavailable, Answer::Later),
+        (Fault::Refused(Refusal::Conflict), Answer::Conflict),
     ] {
         let mut policy = Policy::new([1]).unwrap();
         policy.changes_at_once = 1;
@@ -242,6 +244,50 @@ fn a_limit_and_an_unclear_outcome_are_passed_on() {
         service.answer(1, next, now);
         assert_eq!(service.answer(1, next, now), last);
     }
+}
+
+/// How often the hardware was asked, by a counter whose writes all fail.
+struct Failing(std::rc::Rc<std::cell::Cell<u32>>);
+
+impl Counter for Failing {
+    fn read(&mut self, _: u64, _: StoreLabel) -> Result<Mark, Fault> {
+        Err(Fault::Refused(Refusal::Unknown))
+    }
+    fn register(&mut self, _: u64, _: StoreLabel, _: Mark) -> Result<(), Fault> {
+        self.0.set(self.0.get() + 1);
+        Err(Fault::NotDone)
+    }
+    fn advance(&mut self, _: u64, _: StoreLabel, _: Mark, _: Mark) -> Result<(), Fault> {
+        unreachable!()
+    }
+    fn stores(&mut self, _: u64) -> Result<usize, Fault> {
+        match self.0.get() {
+            0..5 => Ok(0),
+            _ => Err(Fault::Unavailable),
+        }
+    }
+    fn wear(&mut self) -> Result<Option<(u64, bool)>, Fault> {
+        Err(Fault::Unavailable)
+    }
+}
+
+/// Writes that fail may still wear the hardware. And a counter that cannot be
+/// asked must not look like one with room to spare.
+#[test]
+fn failing_writes_are_limited_and_nothing_is_guessed() {
+    let tries = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut policy = Policy::new([1]).unwrap();
+    policy.changes_at_once = 3;
+    let mut service = Service::new(Failing(tries.clone()), policy);
+    let now = Instant::now();
+    let register = Request::Register(STORE, mark(1, 1));
+    for _ in 0..9 {
+        assert_eq!(service.answer(1, register, now), Answer::Later);
+    }
+    assert_eq!(tries.get(), 3);
+    tries.set(5);
+    assert_eq!(service.answer(1, register, now), Answer::Unavailable);
+    assert_eq!(service.answer(1, Request::Wear, now), Answer::Unavailable);
 }
 
 fn raw(folder: &Folder, bytes: &[u8]) -> Option<Answer> {
@@ -358,11 +404,11 @@ impl Counter for Slow {
         std::thread::sleep(Duration::from_millis(300));
         Counter::advance(&mut self.0, owner, store, current, next)
     }
-    fn stores(&self, owner: u64) -> usize {
+    fn stores(&mut self, owner: u64) -> Result<usize, Fault> {
         self.0.stores(owner)
     }
-    fn wear(&self) -> Option<(u64, bool)> {
-        None
+    fn wear(&mut self) -> Result<Option<(u64, bool)>, Fault> {
+        Ok(None)
     }
 }
 

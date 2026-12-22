@@ -23,13 +23,13 @@ The Linux kernel records which user made a connection. The service asks the kern
 
 - **Strict order.** Requests are taken one at a time, in the order of their connections. So a change that a program gave up on can never happen after a later question was answered. Vault depends on this.
 - **Half a second to ask.** A slow or silent caller is cut off, and what they did not finish asking is not done.
-- **A limit on changes.** 30 at once, then one more every five minutes. Otherwise a program that saves without end would wear out a TPM within minutes. Reading and refused requests are free.
+- **A limit on changes.** 30 at once, then one more every five minutes. Otherwise a program that saves without end would wear out a TPM within minutes. Reading and refused requests are free. Changes that failed in the hardware count, because they may have worn it.
 - **64 stores for each user**, so that nobody can take all the room.
 - **Fixed-size messages.** Anything unexpected is refused.
 
 ## Limits
 
-- The counter is in memory. Joining the service with the [TPM counter](../tpm-counter/README.md) is the next step.
+- The program here keeps the counter in memory. [Another one](../tpm-service/README.md) joins the service with a simulated TPM.
 - Root can do anything on the machine, including becoming a listed user.
 - A listed user can slow the others down by connecting again and again.
 - Registering a label that another user already has is refused, which shows that it exists. Labels are random, so only someone who has seen that chamber file could ask.
