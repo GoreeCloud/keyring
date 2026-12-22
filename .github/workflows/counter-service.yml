@@ -1,0 +1,28 @@
+name: Counter service qualification
+on:
+  pull_request:
+    paths: ["qualification/counter-service/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/counter-service.yml"]
+  push:
+    branches: [main]
+    paths: ["qualification/counter-service/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/counter-service.yml"]
+permissions:
+  contents: read
+jobs:
+  counter-service:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: qualification/counter-service
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.99.1 fmt -- --check
+      - run: cargo +1.99.1 fetch --locked
+      - run: cargo +1.99.1 test --locked --offline
+      - run: cargo +1.99.1 clippy --locked --offline --all-targets -- -D warnings
+      - run: cargo +1.99.1 build --locked --offline
+      - name: Test with different real users
+        run: sudo python3 -I test_users.py target/debug/counter-service

@@ -1,0 +1,19 @@
+[package]
+name = "keyring-counter-service"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+description = "Local service for Keyring's generation counter. Test only: the counter is kept in memory."
+
+[[bin]]
+name = "counter-service"
+path = "src/main.rs"
+
+# Standalone on purpose: the system-call library is not a dependency of Keyring.
+[workspace]
+
+[dependencies]
+gc-keyring = { path = "../.." }
+rustix = { version = "=1.1.7", features = ["net", "process"] }
