@@ -2,8 +2,8 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.1 |
-| Last edited | 2026-12-22T12:04:36+00:00 |
+| Internal document revision | rev.2 |
+| Last edited | 2026-12-22T12:31:31+00:00 |
 | External document version | Not assigned |
 
 No dates are promised. A stage is done only when its gate is met with evidence.
@@ -21,7 +21,7 @@ No dates are promised. A stage is done only when its gate is met with evidence.
 
 ## Next
 
-1. Decide how machines without a TPM keep a counter.
+1. Decide how phones and other personal devices without a TPM keep a counter, and how several devices share one chamber.
 2. Decide who holds the TPM's secret, and how a lost TPM is recovered.
 3. Start the local daemon with authenticated callers.
 4. Show the counter's write warning to a person.

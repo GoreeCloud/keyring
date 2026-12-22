@@ -2,8 +2,8 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.1 |
-| Last edited | 2026-12-22T12:04:36+00:00 |
+| Internal document revision | rev.2 |
+| Last edited | 2026-12-22T12:31:31+00:00 |
 | External document version | Not assigned |
 
 None of this exists yet. Order and gates are in [the roadmap](ROADMAP.md).
@@ -11,7 +11,8 @@ None of this exists yet. Order and gates are in [the roadmap](ROADMAP.md).
 | Priority | Capability | Depends on | Accepted when |
 | --- | --- | --- | --- |
 | 1 | A real counter for Vault on machines with a TPM | A chosen write limit for the TPM model, an owner for its secret, a recovery path, the owner's approval for that machine | Power loss, restored files and a lost TPM are tested on that hardware |
-| 1 | A counter for machines without a TPM | A design decision | Restoring the machine's disk or a snapshot cannot bring back an older state unnoticed |
+| 1 | A counter for personal devices without a TPM, such as phones | A design decision; hosted servers need none, because they [never open chambers](GENERATION-COUNTER.md#machines-without-a-tpm) | Restoring the device cannot bring back an older state unnoticed |
+| 1 | One chamber used on several devices | A design decision | A save on one device is accepted on the others, and an older one is still refused |
 | 1 | Authenticated callers | A local daemon | Another program or user is refused, with tests |
 | 2 | Encrypted local credential store with separate collections | Key custody and unlock | Damage, crash, wrong-user and restore tests pass |
 | 2 | Secret Service on Linux | Local daemon | Common Linux apps can store and read, and cannot read each other's items without a grant |
