@@ -1,6 +1,6 @@
 # Trusted generation counter
 
-Status: rules and in-memory model (`src/generation.rs`), plus a simulated TPM qualification. There is no durable or rollback-resistant counter for real use yet, and no caller is authenticated. Do not rely on it to protect real data.
+Status: rules and in-memory model (`src/generation.rs`), plus a simulated TPM qualification. There is no durable or rollback-resistant counter for real use yet, and callers are only checked in a test service. Do not rely on it to protect real data.
 
 ## Why it exists
 
@@ -22,6 +22,10 @@ Every other call is refused and changes nothing. A counter that wears out also r
 ## Simulated TPM
 
 [A separate qualification crate](../qualification/tpm-counter/README.md) keeps these rules in a simulated TPM. It resists restored files. Each Vault save makes one TPM write, and the industry minimum for a TPM's lifetime is small, so the counter tracks its writes, warns early and stops at a limit. Nothing here has touched a real TPM.
+
+## Service
+
+[A small local service](../qualification/counter-service/README.md) answers several users of one machine and keeps their stores apart. It is a test with the counter in memory. The kernel tells it which user is asking. It cannot tell apart two programs of the same user.
 
 ## Machines without a TPM
 

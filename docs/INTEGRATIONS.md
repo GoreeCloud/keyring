@@ -2,8 +2,8 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.1 |
-| Last edited | 2026-12-22T12:04:36+00:00 |
+| Internal document revision | rev.2 |
+| Last edited | 2026-12-22T19:06:33+00:00 |
 | External document version | Not assigned |
 
 No integration is live. No secrets, addresses or accounts belong in this file.
@@ -38,6 +38,7 @@ Vault is GPL-3.0 and Keyring is Apache-2.0. No source is copied between them.
 | --- | --- | --- |
 | `ring` 0.17 | Hashes, signatures and encryption in tests and in the TPM qualification | Not used by the `gc-keyring` program |
 | `tss-esapi` 7.7 with the system's TPM 2 libraries | The TPM qualification | Separate package; not a dependency of Keyring |
+| `rustix` 1.1 | Asking the kernel who is calling, in the counter service | Separate package; not a dependency of Keyring |
 | `swtpm`, `tpm2-tools` | Simulated TPM for tests | Test tools only |
 
 Planned: Secret Service over D-Bus, PKCS#11, and browser access that checks the site's address.
