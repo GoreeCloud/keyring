@@ -16,6 +16,7 @@ use tss_esapi::structures::{Auth, MaxNvBuffer, NvPublicBuilder, SymmetricDefinit
 use tss_esapi::{Context, TctiNameConf};
 
 const SIZE: usize = 32;
+const SIMULATOR: &str = "swtpm:host=127.0.0.1,port=";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectError {
@@ -37,12 +38,17 @@ fn unavailable<E>(_: E) -> CellError {
 impl TpmCell {
     /// Only a simulator address is accepted. A real TPM needs a review first.
     pub fn simulated(address: &str, index: u32, secret: &[u8; 32]) -> Result<Self, ConnectError> {
-        if !address.starts_with("swtpm:host=127.0.0.1,") {
-            return Err(ConnectError::NotASimulator);
-        }
+        // The whole address must match, and only the checked port is passed on.
+        let port = address
+            .strip_prefix(SIMULATOR)
+            .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .ok_or(ConnectError::NotASimulator)?;
+        let address = format!("{SIMULATOR}{port}");
         let connect = || -> tss_esapi::Result<Self> {
             Ok(Self {
-                context: Context::new(TctiNameConf::from_str(address)?)?,
+                context: Context::new(TctiNameConf::from_str(&address)?)?,
                 index: NvIndexTpmHandle::new(index)?,
                 auth: Auth::try_from(secret.to_vec())?,
             })

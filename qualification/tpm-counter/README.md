@@ -16,6 +16,8 @@ The TPM value is read and written through an HMAC session keyed by its own rando
 | Counter killed and TPM power cut at 30 random moments, repeated in every run | Every confirmed change survived |
 | TPM reply lost | Resolved by reading back, or reported as unclear until reopened |
 | TPM cleared or replaced | Reported as missing, never restarted silently |
+| First set-up interrupted before its TPM write | Can be repeated; refused once any store is recorded |
+| Write limit reached | Changes refused, reading still works, no TPM write |
 | Wrong secret, 40 times | Refused, and the TPM did not lock |
 | Vault's live chamber using this counter, whole disk restored | Refused (local check, not in this repository) |
 
@@ -30,7 +32,18 @@ TPM memory survives a limited amount of writing. One Vault save makes **one** TP
 
 All stores share one TPM value, so the saves of every chamber count together. Makers often publish no figure. The first row divides the total by 32 bytes; real chips may write more internally.
 
-The guaranteed minimum is still small. Before a real TPM is used, find the maker's figure for that model or decide on a limit, count the writes, and warn well before it is reached.
+The guaranteed minimum is small, so the counter keeps its own tally:
+
+- The number of TPM writes is stored in the counter file. The TPM's digest covers it, so restoring an older file cannot lower it.
+- Whoever opens the counter gives two numbers: when to warn and when to stop. `wear()` reports the writes made, the writes left and whether the warning point is reached.
+- At the limit, registering and advancing are refused. Reading still works, so a chamber can still be opened. Raising the limit is a deliberate choice.
+- `WriteLimit::profile_minimum()` warns at 2,500 writes and stops at 3,125. At 20 saves a day the warning comes about a month before the stop. Use it only when the maker gives no figure.
+
+The tally has gaps. It does not know about writes by other software or by an earlier counter in the same TPM, so give a new counter only what is left. A crash between a TPM write that failed and the next successful one can lose that attempt from the tally.
+
+## Interrupted set-up
+
+If power fails during the first set-up, opening reports a missing TPM value. Run `set_up` again with the same index. Do not create the index again if it already exists. If set-up then reports that the counter is already set up, the first attempt did finish: open it instead.
 
 ## Limits
 
@@ -43,7 +56,7 @@ The guaranteed minimum is still small. Before a real TPM is used, find the maker
 
 ## Before a real TPM
 
-Decide on a write limit for that model, decide who holds the owner authority and the secret, document recovery, choose an index number that nothing else uses, and get the owner's approval for the specific machine.
+Choose the write limit for that model, decide who holds the owner authority and the secret, document recovery, choose an index number that nothing else uses, and get the owner's approval for the specific machine.
 
 ## Run
 

@@ -3,6 +3,9 @@
 //! A change writes the new state to its own file first and then replaces the
 //! cell's digest. That one replacement is the moment the change happens. Before
 //! it the old file is current, after it the new one is; both exist meanwhile.
+//!
+//! The state also counts the cell's writes, because a TPM survives only so many.
+//! The digest covers that count, so restoring files cannot lower it either.
 
 use crate::{Cell, CellError, Digest};
 use keyring_core::generation::{CounterModel, Entry, Mark, Refusal, StoreLabel};
@@ -11,9 +14,50 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"GCKCNT02";
+const MAGIC: &[u8; 8] = b"GCKCNT03";
 const ENTRY: usize = 16 + 8 + 32;
 const MAX_FILE: u64 = 1 << 20;
+
+/// 100 KB in 32-byte writes: the least that a PC Client TPM must survive.
+pub const PROFILE_MINIMUM_WRITES: u64 = 100_000 / 32;
+
+/// How many cell writes a counter may make, and when it starts to warn.
+/// The right numbers depend on the TPM model, so the caller must choose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriteLimit {
+    warn: u64,
+    stop: u64,
+}
+
+impl WriteLimit {
+    /// `None` unless the warning comes before the stop.
+    pub const fn new(warn: u64, stop: u64) -> Option<Self> {
+        if warn < stop {
+            Some(Self { warn, stop })
+        } else {
+            None
+        }
+    }
+
+    /// For a TPM whose maker gives no figure. The warning leaves 625 writes,
+    /// about a month at 20 saves a day.
+    pub const fn profile_minimum() -> Self {
+        Self {
+            warn: 2_500,
+            stop: PROFILE_MINIMUM_WRITES,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Wear {
+    /// Cell writes made by this counter, including its set-up.
+    pub writes: u64,
+    /// Writes left before changes are refused.
+    pub left: u64,
+    /// The warning point is reached. Someone should be told.
+    pub warn: bool,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LedgerError {
@@ -29,6 +73,8 @@ pub enum LedgerError {
     AlreadySetUp,
     /// The disk or the TPM refused, and the previous state is still current.
     NothingChanged,
+    /// The write limit is reached. Reading still works; nothing changed.
+    LimitReached,
 }
 
 impl From<Refusal> for LedgerError {
@@ -52,8 +98,9 @@ fn hash(bytes: &[u8]) -> Digest {
     out
 }
 
-fn encode(model: &CounterModel) -> Vec<u8> {
+fn encode(model: &CounterModel, writes: u64) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
+    out.extend(writes.to_be_bytes());
     for (label, entry) in model.entries() {
         out.extend(label.0);
         out.extend(entry.owner.to_be_bytes());
@@ -63,9 +110,11 @@ fn encode(model: &CounterModel) -> Vec<u8> {
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<CounterModel> {
-    let body = bytes.strip_prefix(MAGIC)?;
-    if body.len() % ENTRY != 0 {
+fn decode(bytes: &[u8]) -> Option<(CounterModel, u64)> {
+    let (writes, body) = bytes.strip_prefix(MAGIC)?.split_first_chunk::<8>()?;
+    let writes = u64::from_be_bytes(*writes);
+    // Naming a state takes a write, so no real state says zero.
+    if writes == 0 || body.len() % ENTRY != 0 {
         return None;
     }
     let entries: Option<Vec<_>> = body
@@ -85,7 +134,7 @@ fn decode(bytes: &[u8]) -> Option<CounterModel> {
         .collect();
     let model = CounterModel::from_entries(entries?).ok()?;
     // One state has one form, so its digest cannot name two meanings.
-    (encode(&model) == bytes).then_some(model)
+    (encode(&model, writes) == bytes).then_some((model, writes))
 }
 
 fn file_name(digest: &Digest) -> String {
@@ -98,6 +147,8 @@ pub struct Ledger<C: Cell> {
     cell: C,
     model: CounterModel,
     digest: Digest,
+    writes: u64,
+    limit: WriteLimit,
     /// False after an unclear change. Only reopening can clear it.
     certain: bool,
     _lock: File,
@@ -119,24 +170,32 @@ fn lock(dir: &Path) -> Result<File, LedgerError> {
 
 impl<C: Cell> Ledger<C> {
     /// Start an empty counter. The caller must have created an unused cell.
-    /// Refused if any state is present, so it cannot replace a counter.
-    pub fn set_up(dir: &Path, mut cell: C) -> Result<Self, LedgerError> {
+    /// Refused if a state with any store is present, so it cannot replace a
+    /// counter. If it stopped before its cell write, it left only the empty
+    /// state behind, and can simply be repeated.
+    pub fn set_up(dir: &Path, mut cell: C, limit: WriteLimit) -> Result<Self, LedgerError> {
         let lock = lock(dir)?;
-        let present = fs::read_dir(dir)
-            .map_err(|_| LedgerError::NothingChanged)?
-            .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().starts_with("state-"));
-        if present || cell.read() != Err(CellError::Missing) {
+        let model = CounterModel::new();
+        let bytes = encode(&model, 1);
+        let digest = hash(&bytes);
+        let empty = file_name(&digest);
+        for entry in fs::read_dir(dir).map_err(|_| LedgerError::NothingChanged)? {
+            let name = entry.map_err(|_| LedgerError::NothingChanged)?.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("state-") && name != empty {
+                return Err(LedgerError::AlreadySetUp);
+            }
+        }
+        if cell.read() != Err(CellError::Missing) {
             return Err(LedgerError::AlreadySetUp);
         }
-        let model = CounterModel::new();
-        let bytes = encode(&model);
-        let digest = hash(&bytes);
         let ledger = Self {
             dir: dir.to_owned(),
             cell,
             model,
             digest,
+            writes: 1,
+            limit,
             certain: true,
             _lock: lock,
         };
@@ -148,14 +207,14 @@ impl<C: Cell> Ledger<C> {
         Ok(ledger)
     }
 
-    pub fn open(dir: &Path, mut cell: C) -> Result<Self, LedgerError> {
+    pub fn open(dir: &Path, mut cell: C, limit: WriteLimit) -> Result<Self, LedgerError> {
         let lock = lock(dir)?;
         let digest = cell.read()?;
         let mut bytes = Vec::new();
         File::open(dir.join(file_name(&digest)))
             .and_then(|file| file.take(MAX_FILE).read_to_end(&mut bytes))
             .map_err(|_| LedgerError::StateMissing)?;
-        let model = (hash(&bytes) == digest)
+        let (model, writes) = (hash(&bytes) == digest)
             .then(|| decode(&bytes))
             .flatten()
             .ok_or(LedgerError::StateMissing)?;
@@ -164,6 +223,8 @@ impl<C: Cell> Ledger<C> {
             cell,
             model,
             digest,
+            writes,
+            limit,
             certain: true,
             _lock: lock,
         };
@@ -200,6 +261,15 @@ impl<C: Cell> Ledger<C> {
         Ok(self.model.read(caller, store)?)
     }
 
+    /// How worn the cell is by this counter. Costs nothing to ask.
+    pub fn wear(&self) -> Wear {
+        Wear {
+            writes: self.writes,
+            left: self.limit.stop.saturating_sub(self.writes),
+            warn: self.writes >= self.limit.warn,
+        }
+    }
+
     pub fn register(
         &mut self,
         caller: u64,
@@ -229,7 +299,11 @@ impl<C: Cell> Ledger<C> {
         }
         let mut next = self.model.clone();
         edit(&mut next)?;
-        let bytes = encode(&next);
+        if self.writes >= self.limit.stop {
+            return Err(LedgerError::LimitReached);
+        }
+        let writes = self.writes + 1;
+        let bytes = encode(&next, writes);
         let digest = hash(&bytes);
         // Reading costs no wear, and notices a change made behind our back.
         if self.cell.read()? != self.digest {
@@ -239,6 +313,8 @@ impl<C: Cell> Ledger<C> {
         self.store(&digest, &bytes)
             .map_err(|_| LedgerError::NothingChanged)?;
         self.certain = false;
+        // Counted even if it fails: the TPM may have written without replying.
+        self.writes = writes;
         if let Err(error) = self.cell.write(&digest) {
             // The reply was lost, not necessarily the write. Ask.
             match self.cell.read() {

@@ -1,7 +1,7 @@
 //! The ledger against a simulated TPM (swtpm). Needs swtpm and tpm2-tools.
 //! Tests named `limit_` record a weakness that was observed, not a success.
 use keyring_core::generation::{Mark, Refusal, StoreLabel};
-use keyring_tpm_counter_qualification::ledger::{Ledger, LedgerError};
+use keyring_tpm_counter_qualification::ledger::{Ledger, LedgerError, WriteLimit};
 use keyring_tpm_counter_qualification::tpm::{ConnectError, TpmCell};
 use keyring_tpm_counter_qualification::{Cell, CellError, Digest};
 use std::io::{BufRead, BufReader};
@@ -15,6 +15,8 @@ const INDEX: u32 = 0x0180_4743;
 const SECRET: [u8; 32] = [0x41; 32];
 const VAULT: u64 = 1;
 const STORE: StoreLabel = StoreLabel([7; 16]);
+/// Out of the way: the limit has its own tests.
+const LIMIT: WriteLimit = WriteLimit::new(1_000_000, 2_000_000).unwrap();
 
 /// One simulated TPM with its own state and counter directory.
 struct Sim {
@@ -97,11 +99,11 @@ impl Sim {
     fn set_up(&self) -> Ledger<TpmCell> {
         let mut cell = self.cell();
         cell.create().unwrap();
-        Ledger::set_up(&self.counter(), cell).unwrap()
+        Ledger::set_up(&self.counter(), cell, LIMIT).unwrap()
     }
 
     fn open(&self) -> Result<Ledger<TpmCell>, LedgerError> {
-        Ledger::open(&self.counter(), self.cell())
+        Ledger::open(&self.counter(), self.cell(), LIMIT)
     }
 
     fn tool(&self, name: &str, args: &[&str]) -> bool {
@@ -235,7 +237,7 @@ fn changed_or_missing_files_are_refused() {
         let mut bad = good.clone();
         bad[at] ^= 1;
         std::fs::write(&file, bad).unwrap();
-        if at % 16 == 0 {
+        if at % 8 == 0 {
             assert_eq!(error(sim.open()), LedgerError::StateMissing, "byte {at}");
         }
     }
@@ -257,7 +259,7 @@ fn a_cleared_tpm_is_reported_and_never_reset() {
     assert_eq!(cell.read(), Err(CellError::Missing), "created, not written");
     drop(cell);
     assert_eq!(error(sim.open()), LedgerError::CellMissing);
-    let again = Ledger::set_up(&sim.counter(), sim.cell());
+    let again = Ledger::set_up(&sim.counter(), sim.cell(), LIMIT);
     assert_eq!(error(again), LedgerError::AlreadySetUp);
 }
 
@@ -279,6 +281,18 @@ fn only_a_simulator_address_is_accepted() {
         "device:/dev/tpmrm0",
         "tabrmd:",
         "swtpm:host=10.0.0.1,port=1",
+        "swtpm:host=127.0.0.1",
+        "swtpm:host=127.0.0.1,",
+        "swtpm:host=127.0.0.1,path=/dev/tpmrm0",
+        "swtpm:host=127.0.0.1,host=10.0.0.1,port=1",
+        "swtpm:host=127.0.0.1,port=1,host=10.0.0.1",
+        "swtpm:host=127.0.0.1,port=1,path=/dev/tpmrm0",
+        "swtpm:host=127.0.0.1,port=",
+        "swtpm:host=127.0.0.1,port=0",
+        "swtpm:host=127.0.0.1,port=+1",
+        "swtpm:host=127.0.0.1,port= 1",
+        "swtpm:host=127.0.0.1,port=65536",
+        " swtpm:host=127.0.0.1,port=1",
     ] {
         let refused = TpmCell::simulated(address, INDEX, &SECRET).err();
         assert_eq!(refused, Some(ConnectError::NotASimulator), "{address}");
@@ -299,7 +313,7 @@ fn a_second_user_is_kept_out() {
         }
     }
     assert_eq!(
-        error(Ledger::open(&sim.counter(), Never)),
+        error(Ledger::open(&sim.counter(), Never, LIMIT)),
         LedgerError::InUse
     );
     drop(ledger);
@@ -323,7 +337,7 @@ fn only_real_changes_write_to_the_tpm() {
     drop(sim.set_up());
     let count = std::rc::Rc::new(std::cell::Cell::new(0));
     let cell = Counting(sim.cell(), count.clone());
-    let mut ledger = Ledger::open(&sim.counter(), cell).unwrap();
+    let mut ledger = Ledger::open(&sim.counter(), cell, LIMIT).unwrap();
     let cost = |ledger: &mut Ledger<Counting>, act: &dyn Fn(&mut Ledger<Counting>)| {
         count.set(0);
         act(ledger);
@@ -399,6 +413,8 @@ fn sudden_death_of_either_side_keeps_every_confirmed_change() {
             "a change was lost"
         );
         assert!(found <= confirmed + 1, "a change nobody asked for");
+        // Set-up, registration and one write for each later save.
+        assert_eq!(ledger.wear().writes, found + 1, "a write was not counted");
         unheard += found - confirmed;
         reached = found;
     }
@@ -413,7 +429,7 @@ fn crash_writer() {
     };
     let dir = std::env::var_os("KEYRING_TPM_TEST_DIR").unwrap();
     let cell = TpmCell::simulated(&address, INDEX, &SECRET).unwrap();
-    let mut ledger = Ledger::open(Path::new(&dir), cell).unwrap();
+    let mut ledger = Ledger::open(Path::new(&dir), cell, LIMIT).unwrap();
     let mut generation = ledger.read(VAULT, STORE).unwrap().generation;
     loop {
         generation += 1;
@@ -444,4 +460,30 @@ fn limit_tpm_owner_and_index_secret_together_can_roll_back() {
     copy(&old, &sim.counter());
     let current = sim.open().unwrap().read(VAULT, STORE);
     assert_eq!(current, Ok(mark(1, 1)), "the rollback is not noticed");
+}
+
+/// Power fails between the first file and the first TPM write.
+#[test]
+fn an_interrupted_set_up_can_be_repeated_after_power_returns() {
+    struct Stopped(TpmCell);
+    impl Cell for Stopped {
+        fn read(&mut self) -> Result<Digest, CellError> {
+            self.0.read()
+        }
+        fn write(&mut self, _: &Digest) -> Result<(), CellError> {
+            Err(CellError::Unavailable)
+        }
+    }
+    let mut sim = Sim::new();
+    let mut cell = sim.cell();
+    cell.create().unwrap();
+    let stopped = Ledger::set_up(&sim.counter(), Stopped(cell), LIMIT);
+    assert_eq!(error(stopped), LedgerError::Unavailable);
+    sim.cut_power();
+    sim.start();
+    assert_eq!(error(sim.open()), LedgerError::CellMissing);
+    let mut ledger = Ledger::set_up(&sim.counter(), sim.cell(), LIMIT).unwrap();
+    ledger.register(VAULT, STORE, mark(1, 1)).unwrap();
+    drop(ledger);
+    assert_eq!(sim.open().unwrap().read(VAULT, STORE), Ok(mark(1, 1)));
 }

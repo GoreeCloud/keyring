@@ -21,7 +21,7 @@ Every other call is refused and changes nothing. `tests/fixtures/counter-contrac
 
 ## Simulated TPM
 
-[A separate qualification crate](../qualification/tpm-counter/README.md) keeps these rules in a simulated TPM. It resists restored files, but each Vault save costs two TPM writes, and the industry minimum for a TPM's lifetime is small. It recommends a contract that needs one write per save. Nothing here has touched a real TPM.
+[A separate qualification crate](../qualification/tpm-counter/README.md) keeps these rules in a simulated TPM. It resists restored files. Each Vault save makes one TPM write, and the industry minimum for a TPM's lifetime is small, so the counter tracks its writes, warns early and stops at a limit. Nothing here has touched a real TPM.
 
 ## Before a real counter
 
