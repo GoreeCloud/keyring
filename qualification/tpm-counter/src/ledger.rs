@@ -5,14 +5,14 @@
 //! it the old file is current, after it the new one is; both exist meanwhile.
 
 use crate::{Cell, CellError, Digest};
-use keyring_core::generation::{CounterModel, Entry, Mark, Position, Refusal, StoreLabel};
+use keyring_core::generation::{CounterModel, Entry, Mark, Refusal, StoreLabel};
 use ring::digest::{digest, SHA256};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"GCKCNT01";
-const ENTRY: usize = 16 + 8 + 32 + 1 + 32;
+const MAGIC: &[u8; 8] = b"GCKCNT02";
+const ENTRY: usize = 16 + 8 + 32;
 const MAX_FILE: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,20 +54,11 @@ fn hash(bytes: &[u8]) -> Digest {
 
 fn encode(model: &CounterModel) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
-    let put = |out: &mut Vec<u8>, mark: Mark| {
-        out.extend(mark.generation.to_be_bytes());
-        out.extend(mark.save);
-    };
     for (label, entry) in model.entries() {
         out.extend(label.0);
         out.extend(entry.owner.to_be_bytes());
-        put(&mut out, entry.position.current);
-        out.push(entry.position.pending.is_some().into());
-        let none = Mark {
-            generation: 0,
-            save: [0; 24],
-        };
-        put(&mut out, entry.position.pending.unwrap_or(none));
+        out.extend(entry.current.generation.to_be_bytes());
+        out.extend(entry.current.save);
     }
     out
 }
@@ -77,27 +68,16 @@ fn decode(bytes: &[u8]) -> Option<CounterModel> {
     if body.len() % ENTRY != 0 {
         return None;
     }
-    let mark = |at: &[u8]| -> Option<Mark> {
-        Some(Mark {
-            generation: u64::from_be_bytes(at[..8].try_into().ok()?),
-            save: at[8..32].try_into().ok()?,
-        })
-    };
     let entries: Option<Vec<_>> = body
         .as_chunks::<ENTRY>()
         .0
         .iter()
         .map(|chunk| {
-            let pending = match chunk[56] {
-                0 => None,
-                1 => Some(mark(&chunk[57..])?),
-                _ => return None,
-            };
             let entry = Entry {
                 owner: u64::from_be_bytes(chunk[16..24].try_into().ok()?),
-                position: Position {
-                    current: mark(&chunk[24..56])?,
-                    pending,
+                current: Mark {
+                    generation: u64::from_be_bytes(chunk[24..32].try_into().ok()?),
+                    save: chunk[32..].try_into().ok()?,
                 },
             };
             Some((StoreLabel(chunk[..16].try_into().ok()?), entry))
@@ -213,7 +193,7 @@ impl<C: Cell> Ledger<C> {
         }
     }
 
-    pub fn read(&mut self, caller: u64, store: StoreLabel) -> Result<Position, LedgerError> {
+    pub fn read(&mut self, caller: u64, store: StoreLabel) -> Result<Mark, LedgerError> {
         if !self.certain {
             return Err(LedgerError::Unavailable);
         }
@@ -229,23 +209,15 @@ impl<C: Cell> Ledger<C> {
         self.change(|model| model.register(caller, store, first))
     }
 
-    pub fn prepare(
+    /// The one change that a Vault save needs, and one TPM write.
+    pub fn advance(
         &mut self,
         caller: u64,
         store: StoreLabel,
         current: Mark,
         next: Mark,
     ) -> Result<(), LedgerError> {
-        self.change(|model| model.prepare(caller, store, current, next))
-    }
-
-    pub fn settle(
-        &mut self,
-        caller: u64,
-        store: StoreLabel,
-        landed: Mark,
-    ) -> Result<(), LedgerError> {
-        self.change(|model| model.settle(caller, store, landed))
+        self.change(|model| model.advance(caller, store, current, next))
     }
 
     fn change(
@@ -259,9 +231,6 @@ impl<C: Cell> Ledger<C> {
         edit(&mut next)?;
         let bytes = encode(&next);
         let digest = hash(&bytes);
-        if digest == self.digest {
-            return Ok(()); // nothing new to record, so do not wear the TPM
-        }
         // Reading costs no wear, and notices a change made behind our back.
         if self.cell.read()? != self.digest {
             self.certain = false;

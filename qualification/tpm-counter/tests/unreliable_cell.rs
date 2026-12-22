@@ -120,7 +120,9 @@ fn every_failed_write_is_resolved_or_reported_as_unclear() {
         let mut ledger = Ledger::set_up(&setup.dir, setup.cell.clone()).unwrap();
         ledger.register(1, STORE, mark(1)).unwrap();
         setup.cell.0.borrow_mut().fault = fault;
-        assert_eq!(ledger.prepare(1, STORE, mark(1), mark(2)), answer, "{n}");
+        let landed = mark(if happened { 2 } else { 1 });
+        let after = mark(if happened { 3 } else { 2 });
+        assert_eq!(ledger.advance(1, STORE, mark(1), mark(2)), answer, "{n}");
         {
             let mut state = setup.cell.0.borrow_mut();
             state.fault = Fault::None;
@@ -129,18 +131,16 @@ fn every_failed_write_is_resolved_or_reported_as_unclear() {
         if answer == Err(LedgerError::Unavailable) {
             // Unclear: refuse everything, even reading, until reopened.
             assert_eq!(error(ledger.read(1, STORE)), LedgerError::Unavailable);
-            let more = ledger.settle(1, STORE, mark(1));
+            let more = ledger.advance(1, STORE, landed, after);
             assert_eq!(error(more), LedgerError::Unavailable);
         } else {
-            let pending = ledger.read(1, STORE).unwrap().pending;
-            assert_eq!(pending.is_some(), happened, "{n}");
+            assert_eq!(ledger.read(1, STORE), Ok(landed), "{n}");
         }
         drop(ledger);
         let mut ledger = setup.open().unwrap();
-        let position = ledger.read(1, STORE).unwrap();
-        assert_eq!(position.pending, happened.then(|| mark(2)), "{n}");
+        assert_eq!(ledger.read(1, STORE), Ok(landed), "{n}");
         assert_eq!(setup.states(), 1, "{n}: only the current state remains");
-        ledger.settle(1, STORE, mark(1)).unwrap();
+        ledger.advance(1, STORE, landed, after).unwrap();
     }
 }
 
@@ -150,7 +150,7 @@ fn a_change_behind_our_back_stops_the_ledger() {
     let mut ledger = Ledger::set_up(&setup.dir, setup.cell.clone()).unwrap();
     ledger.register(1, STORE, mark(1)).unwrap();
     setup.cell.0.borrow_mut().value = Some([9; 32]);
-    let refused = ledger.prepare(1, STORE, mark(1), mark(2));
+    let refused = ledger.advance(1, STORE, mark(1), mark(2));
     assert_eq!(error(refused), LedgerError::Unavailable);
     assert_eq!(
         setup.cell.0.borrow().value,
@@ -190,9 +190,9 @@ fn a_disk_failure_changes_nothing() {
     ledger.register(1, STORE, mark(1)).unwrap();
     let before = setup.cell.0.borrow().value;
     std::fs::create_dir(setup.dir.join("partial")).unwrap();
-    let refused = ledger.prepare(1, STORE, mark(1), mark(2));
+    let refused = ledger.advance(1, STORE, mark(1), mark(2));
     assert_eq!(error(refused), LedgerError::NothingChanged);
     assert_eq!(setup.cell.0.borrow().value, before);
     std::fs::remove_dir(setup.dir.join("partial")).unwrap();
-    ledger.prepare(1, STORE, mark(1), mark(2)).unwrap();
+    ledger.advance(1, STORE, mark(1), mark(2)).unwrap();
 }

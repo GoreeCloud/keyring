@@ -1,10 +1,10 @@
 name: TPM counter qualification
 on:
   pull_request:
-    paths: ["qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v1.txt", ".github/workflows/tpm-counter.yml"]
+    paths: ["qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-counter.yml"]
   push:
     branches: [main]
-    paths: ["qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v1.txt", ".github/workflows/tpm-counter.yml"]
+    paths: ["qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-counter.yml"]
 permissions:
   contents: read
 jobs:

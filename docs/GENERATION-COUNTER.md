@@ -8,15 +8,16 @@ A Vault chamber file is encrypted and authenticated, but an older copy of it is 
 
 ## Rules
 
-A mark is a generation number and a random save label. For each store the counter keeps the current mark and at most one pending mark.
+A mark is a generation number and a random save label. For each store the counter keeps one mark: the current save.
 
 | Call | Allowed when | Result |
 | --- | --- | --- |
 | `register(first)` | The store is unknown and the generation is 1 | `first` is current |
-| `prepare(current, next)` | `current` matches, nothing is pending, `next` is exactly one higher | `next` is pending |
-| `settle(landed)` | `landed` is the current or the pending mark | `landed` is current, nothing is pending |
+| `advance(current, next)` | `current` matches and `next` is exactly one higher | `next` is current |
 
-Every other call is refused and changes nothing. `tests/fixtures/counter-contract-v1.txt` lists the shared cases. Vault runs the same file; change both together, under a new version.
+Vault stores the new save beside the current one and then calls `advance`. That one change decides which save counts, so nothing is ever pending.
+
+Every other call is refused and changes nothing. `tests/fixtures/counter-contract-v2.txt` lists the shared cases. Vault runs the same file; change both together, under a new version.
 
 ## Simulated TPM
 
@@ -28,6 +29,7 @@ Every other call is refused and changes nothing. `tests/fixtures/counter-contrac
 | --- | --- |
 | Rollback resistance | State kept where replacing or restoring files, disk images or virtual machine snapshots cannot lower it. A plain file does not qualify. |
 | Durability | Each change survives power loss before the reply. An unclear outcome is reported as unavailable, never as success. |
+| Order | A request never takes effect after a later one was answered. Vault deletes the save that is not current, so a late change would name a save that is gone. |
 | Caller identity | Only the authorized Vault for a store can call. Other callers get the same answer as for an unknown store. |
-| Hardware limits | A Vault save makes two changes. TPM counters and storage have limited write endurance, so measure the expected use first. |
+| Hardware limits | A Vault save makes one change. TPM counters and storage have limited write endurance, so measure the expected use first. |
 | Loss and replacement | A documented, deliberate recovery path for a failed device. Never reset a counter silently. |

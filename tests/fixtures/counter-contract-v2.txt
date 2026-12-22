@@ -1,0 +1,44 @@
+# Counter contract, version 2. Vault and Keyring run this exact file.
+# A mark is generation:label. Each "store" line starts an unknown store.
+# "read" shows the current mark.
+
+store registration
+read => unknown
+advance 1:1 2:2 => unknown
+register 0:1 => conflict
+register 2:1 => conflict
+read => unknown
+register 1:1 => ok
+read => 1:1
+register 1:1 => exists
+register 1:2 => exists
+read => 1:1
+
+store advancing
+register 1:1 => ok
+advance 1:9 2:2 => conflict
+advance 2:1 3:2 => conflict
+advance 1:1 1:2 => conflict
+advance 1:1 3:2 => conflict
+advance 1:1 0:2 => conflict
+read => 1:1
+advance 1:1 2:2 => ok
+read => 2:2
+advance 2:2 3:3 => ok
+read => 3:3
+
+store never-twice-and-never-back
+register 1:1 => ok
+advance 1:1 2:2 => ok
+advance 1:1 2:2 => conflict
+advance 1:1 2:3 => conflict
+advance 2:2 1:1 => conflict
+advance 2:2 2:2 => conflict
+read => 2:2
+
+store label-matters-at-the-same-number
+register 1:1 => ok
+advance 1:1 2:2 => ok
+advance 2:9 3:3 => conflict
+advance 2:2 3:3 => ok
+read => 3:3

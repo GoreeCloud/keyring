@@ -4,7 +4,7 @@ Qualification only. It refuses any address except a TPM simulator on the same ma
 
 ## Design
 
-Positions of all stores are kept in an ordinary file. One 32-byte TPM value holds the SHA-256 digest of that file, so one value covers every store. A change writes the new file first and then replaces the digest. That replacement is the moment the change happens. Restoring older files no longer matches the digest and is refused.
+The current save of every store is kept in an ordinary file. One 32-byte TPM value holds the SHA-256 digest of that file, so one value covers every store. A change writes the new file first and then replaces the digest. That replacement is the moment the change happens. Restoring older files no longer matches the digest and is refused.
 
 The TPM value is read and written through an HMAC session keyed by its own random secret, so the secret is never sent and a forged answer is refused.
 
@@ -21,16 +21,16 @@ The TPM value is read and written through an HMAC session keyed by its own rando
 
 ## Wear
 
-TPM memory survives a limited amount of writing. One Vault save makes **two** TPM writes; reading and repeated requests make none.
+TPM memory survives a limited amount of writing. One Vault save makes **one** TPM write. Opening, reading and refused requests make none. The first version of the contract needed two writes per save, and was replaced for that reason.
 
-| Basis | TPM writes | Vault saves, two writes each | Saves with one write each |
-| --- | --- | --- | --- |
-| Minimum the TCG PC Client profile requires: 100 KB written over the TPM's life | about 3,100 | about 1,560 | about 3,100 |
-| Low end measured on real chips in published research, 2016: about 300,000 | 300,000 | 150,000 | 300,000 |
+| Basis | Vault saves | At 20 saves a day |
+| --- | --- | --- |
+| Minimum the TCG PC Client profile requires: 100 KB written over the TPM's life | about 3,100 | about 22 weeks |
+| Low end measured on real chips in published research, 2016: about 300,000 | about 300,000 | about 41 years |
 
-At 20 saves a day, the guaranteed minimum lasts about 11 weeks and the low measured figure about 20 years. Makers often publish no figure. The first row divides the total by 32 bytes; real chips may write more internally.
+All stores share one TPM value, so the saves of every chamber count together. Makers often publish no figure. The first row divides the total by 32 bytes; real chips may write more internally.
 
-Recommendation: change the contract so that a save needs one TPM write. If Vault first stores the new save beside the old one, a single "advance" can switch between them, and the pending step disappears.
+The guaranteed minimum is still small. Before a real TPM is used, find the maker's figure for that model or decide on a limit, count the writes, and warn well before it is reached.
 
 ## Limits
 
@@ -43,7 +43,7 @@ Recommendation: change the contract so that a save needs one TPM write. If Vault
 
 ## Before a real TPM
 
-Agree on the one-write contract, decide who holds the owner authority and the secret, document recovery, choose an index number that nothing else uses, and get the owner's approval for the specific machine.
+Decide on a write limit for that model, decide who holds the owner authority and the secret, document recovery, choose an index number that nothing else uses, and get the owner's approval for the specific machine.
 
 ## Run
 

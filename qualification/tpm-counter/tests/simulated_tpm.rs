@@ -130,11 +130,10 @@ fn mark(generation: u64, save: u8) -> Mark {
     }
 }
 
-/// One save as Vault makes it: announce, then confirm.
+/// What one Vault save asks of the counter.
 fn save<C: Cell>(ledger: &mut Ledger<C>, generation: u64) -> Result<(), LedgerError> {
     let at = |n: u64| mark(n, n as u8);
-    ledger.prepare(VAULT, STORE, at(generation - 1), at(generation))?;
-    ledger.settle(VAULT, STORE, at(generation))
+    ledger.advance(VAULT, STORE, at(generation - 1), at(generation))
 }
 
 fn copy(from: &Path, to: &Path) {
@@ -159,7 +158,7 @@ fn follows_the_shared_contract_cases_and_survives_restarts() {
         let (generation, save) = text.split_once(':').unwrap();
         mark(generation.parse().unwrap(), save.parse().unwrap())
     };
-    let cases = include_str!("../../../tests/fixtures/counter-contract-v1.txt");
+    let cases = include_str!("../../../tests/fixtures/counter-contract-v2.txt");
     let mut checked = 0;
     for line in cases
         .lines()
@@ -179,14 +178,11 @@ fn follows_the_shared_contract_cases_and_survives_restarts() {
         let words: Vec<&str> = call.split(' ').collect();
         let done = |result: Result<(), LedgerError>| result.map(|()| "ok".to_string());
         let outcome = match words[0] {
-            "read" => ledger.read(VAULT, store).map(|position| {
-                let show = |m: Mark| format!("{}:{}", m.generation, m.save[0]);
-                let pending = position.pending.map_or("-".into(), show);
-                format!("{} {pending}", show(position.current))
-            }),
+            "read" => ledger
+                .read(VAULT, store)
+                .map(|current| format!("{}:{}", current.generation, current.save[0])),
             "register" => done(ledger.register(VAULT, store, parse(words[1]))),
-            "prepare" => done(ledger.prepare(VAULT, store, parse(words[1]), parse(words[2]))),
-            "settle" => done(ledger.settle(VAULT, store, parse(words[1]))),
+            "advance" => done(ledger.advance(VAULT, store, parse(words[1]), parse(words[2]))),
             _ => panic!("unknown call: {line}"),
         };
         let shown = outcome.unwrap_or_else(|error| {
@@ -201,7 +197,7 @@ fn follows_the_shared_contract_cases_and_survives_restarts() {
         assert_eq!(shown, expected, "{line}");
         checked += 1;
     }
-    assert_eq!(checked, 51);
+    assert_eq!(checked, 33);
 }
 
 #[test]
@@ -219,8 +215,8 @@ fn restoring_older_counter_files_is_refused() {
     copy(&backup, &sim.counter());
     assert_eq!(error(sim.open()), LedgerError::StateMissing);
     copy(&newest, &sim.counter());
-    let position = sim.open().unwrap().read(VAULT, STORE).unwrap();
-    assert_eq!(position.current, mark(2, 2));
+    let current = sim.open().unwrap().read(VAULT, STORE);
+    assert_eq!(current, Ok(mark(2, 2)));
 }
 
 #[test]
@@ -341,7 +337,7 @@ fn only_real_changes_write_to_the_tpm() {
     );
     assert_eq!(
         cost(&mut ledger, &|l| save(l, 2).unwrap()),
-        2,
+        1,
         "one Vault save"
     );
     assert_eq!(
@@ -351,19 +347,12 @@ fn only_real_changes_write_to_the_tpm() {
         0
     );
     assert_eq!(
-        cost(&mut ledger, &|l| l
-            .settle(VAULT, STORE, mark(2, 2))
-            .unwrap()),
-        0
-    );
-    assert_eq!(
-        cost(&mut ledger, &|l| assert!(l
-            .settle(VAULT, STORE, mark(9, 9))
-            .is_err())),
-        0
+        cost(&mut ledger, &|l| assert!(save(l, 2).is_err())),
+        0,
+        "a refused request"
     );
     let ten = cost(&mut ledger, &|l| (3..=12).for_each(|n| save(l, n).unwrap()));
-    assert_eq!(ten, 20, "ten Vault saves");
+    assert_eq!(ten, 10, "ten Vault saves");
 }
 
 /// Kill the counter and cut the TPM's power at random moments. Every change
@@ -375,7 +364,7 @@ fn sudden_death_of_either_side_keeps_every_confirmed_change() {
     ledger.register(VAULT, STORE, mark(1, 1)).unwrap();
     drop(ledger);
     let mut reached = 1;
-    let mut announced = 0;
+    let mut unheard = 0;
     for round in 0..30_u64 {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash_writer", "--nocapture"])
@@ -402,21 +391,18 @@ fn sudden_death_of_either_side_keeps_every_confirmed_change() {
         let confirmed = lines.last().unwrap_or(first);
         sim.start();
         let mut ledger = sim.open().unwrap();
-        let position = ledger.read(VAULT, STORE).unwrap();
-        let found = position.current.generation;
-        assert_eq!(position.current, mark(found, found as u8));
+        let current = ledger.read(VAULT, STORE).unwrap();
+        let found = current.generation;
+        assert_eq!(current, mark(found, found as u8));
         assert!(
             confirmed > reached && found >= confirmed,
             "a change was lost"
         );
-        if let Some(next) = position.pending {
-            assert_eq!(next, mark(found + 1, (found + 1) as u8));
-            announced += 1;
-            ledger.settle(VAULT, STORE, position.current).unwrap();
-        }
+        assert!(found <= confirmed + 1, "a change nobody asked for");
+        unheard += found - confirmed;
         reached = found;
     }
-    println!("reached {reached}; {announced} of 30 stops fell inside a save");
+    println!("reached {reached}; {unheard} of 30 stops fell between a change and its reply");
 }
 
 /// Helper process for the test above. Does nothing in an ordinary run.
@@ -428,7 +414,7 @@ fn crash_writer() {
     let dir = std::env::var_os("KEYRING_TPM_TEST_DIR").unwrap();
     let cell = TpmCell::simulated(&address, INDEX, &SECRET).unwrap();
     let mut ledger = Ledger::open(Path::new(&dir), cell).unwrap();
-    let mut generation = ledger.read(VAULT, STORE).unwrap().current.generation;
+    let mut generation = ledger.read(VAULT, STORE).unwrap().generation;
     loop {
         generation += 1;
         if save(&mut ledger, generation).is_err() {
@@ -456,6 +442,6 @@ fn limit_tpm_owner_and_index_secret_together_can_roll_back() {
     cell.write(&digest).unwrap();
     drop(cell);
     copy(&old, &sim.counter());
-    let position = sim.open().unwrap().read(VAULT, STORE).unwrap();
-    assert_eq!(position.current, mark(1, 1), "the rollback is not noticed");
+    let current = sim.open().unwrap().read(VAULT, STORE);
+    assert_eq!(current, Ok(mark(1, 1)), "the rollback is not noticed");
 }
