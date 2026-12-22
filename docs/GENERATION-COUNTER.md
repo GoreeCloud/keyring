@@ -23,6 +23,12 @@ Every other call is refused and changes nothing. A counter that wears out also r
 
 [A separate qualification crate](../qualification/tpm-counter/README.md) keeps these rules in a simulated TPM. It resists restored files. Each Vault save makes one TPM write, and the industry minimum for a TPM's lifetime is small, so the counter tracks its writes, warns early and stops at a limit. Nothing here has touched a real TPM.
 
+## Machines without a TPM
+
+A hosted server never opens a chamber. It only stores the sealed files, and needs no counter. Its operator can copy the server or set it back to an earlier state, so nothing kept there could serve as a trusted counter. A device that opens chambers uses its own counter, which also notices when the server hands back an older file.
+
+Still open: devices that open chambers but have no TPM, such as phones, and one chamber shared by several devices, because each counter only knows the saves made through it.
+
 ## Before a real counter
 
 | Requirement | Evidence needed |

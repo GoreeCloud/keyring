@@ -2,14 +2,15 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.1 |
-| Last edited | 2026-12-22T12:04:36+00:00 |
+| Internal document revision | rev.2 |
+| Last edited | 2026-12-22T12:31:31+00:00 |
 | External document version | Not assigned |
 
 There is no release, package or deployment. Everything below uses synthetic data or a simulated TPM.
 
 ## 2026-12-22
 
+- Decided that a hosted server only stores sealed chamber files and never opens them, so it needs no counter.
 - Added the six standard project records in `docs/`.
 - Merged the TPM counter qualification ([PR #3](https://github.com/GoreeCloud/keyring/pull/3)): a counter whose state is fixed by one value in a simulated TPM, with a tally of TPM writes, an early warning and a write limit. An interrupted set-up can be repeated.
 - Merged the generation counter model for Vault ([PR #2](https://github.com/GoreeCloud/keyring/pull/2)). Contract version 2 changes the counter once per save.
