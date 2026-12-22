@@ -12,4 +12,5 @@ protect real resources. All eligibility inputs, including presence and time,
 are synthetic. No release has been qualified.
 
 Run `cargo test --locked --offline` and `cargo run --locked --offline -- status`.
-See [security boundary](docs/BOUNDARY.md). Apache-2.0 first-party code.
+See [security boundary](docs/BOUNDARY.md) and the in-memory
+[generation counter model](docs/GENERATION-COUNTER.md) for Vault. Apache-2.0 first-party code.
