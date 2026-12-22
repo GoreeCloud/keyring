@@ -147,6 +147,7 @@ version = "0.0.0"
 dependencies = [
  "gc-keyring",
  "ring",
+ "rustix",
  "tss-esapi",
 ]
 

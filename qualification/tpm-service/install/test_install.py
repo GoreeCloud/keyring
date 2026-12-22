@@ -1,0 +1,336 @@
+"""Installs, breaks, updates and removes the service on a machine that is thrown
+away afterwards. It changes the system, so never run it on one that matters.
+
+Usage: GC_THROWAWAY_MACHINE=yes test_install.py <TPM service program> <asking program>
+
+Needs root, systemd, swtpm, tpm2-tools and the kernel module tpm_vtpm_proxy. The
+simulated TPM then looks like a device, with the kernel's own resource manager.
+"""
+import hashlib
+import os
+import pathlib
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+assert os.geteuid() == 0, "this test needs root"
+assert os.environ.get("GC_THROWAWAY_MACHINE") == "yes", "read the first lines of this file"
+SETUP = pathlib.Path(__file__).resolve().parent / "setup.sh"
+PROGRAM, CLIENT = (pathlib.Path(word).resolve() for word in sys.argv[1:3])
+STATE = pathlib.Path("/var/lib/gc-counter")
+INSTALLED = pathlib.Path("/usr/local/lib/gc-counter/gc-counter")
+UNIT = pathlib.Path("/etc/systemd/system/gc-counter.service")
+CONF = pathlib.Path("/etc/gc-counter.conf")
+SOCKETS = pathlib.Path("/run/gc-counter")
+assert not any(path.exists() for path in (STATE, INSTALLED, UNIT, CONF)), "installed already"
+
+
+def run(*words, ok=True, **options):
+    done = subprocess.run([str(word) for word in words], text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=120, **options)
+    assert ok is None or (done.returncode == 0) == ok, (words, done.returncode, done.stdout)
+    return done.stdout.strip()
+
+
+def step(text):
+    print(f"-- {text}", flush=True)
+
+
+def setup(*words, ok=True):
+    return run(SETUP, *words, ok=ok)
+
+
+def systemctl(*words, ok=True):
+    return run("systemctl", *words, ok=ok)
+
+
+def show(what):
+    return systemctl("show", "gc-counter", "--value", "-p", what)
+
+
+scratch = pathlib.Path(tempfile.mkdtemp(prefix="install-test-"))
+scratch.chmod(0o755)
+client = scratch / "ask"
+shutil.copy(CLIENT, client)
+client.chmod(0o755)
+chip_folder = scratch / "chip"
+chip_folder.mkdir()
+chip = None
+
+
+def power_on():
+    """A simulated TPM that the kernel offers as /dev/tpmN and /dev/tpmrmN."""
+    global chip
+    log = scratch / "chip.log"
+    with log.open("w") as out:
+        chip = subprocess.Popen(["swtpm", "chardev", "--tpm2", "--vtpm-proxy", "--tpmstate",
+                                 f"dir={chip_folder}"], stdout=out, stderr=out)
+    for _ in range(300):
+        found = re.search(r"/dev/tpm(\d+)", log.read_text())
+        if found and pathlib.Path(f"/dev/tpmrm{found[1]}").exists():
+            run("udevadm", "settle")
+            return found[1]
+        assert chip.poll() is None, log.read_text()
+        time.sleep(0.02)
+    raise AssertionError("no simulated TPM: " + log.read_text())
+
+
+def cut_power():
+    chip.kill()
+    chip.wait()
+    for _ in range(300):
+        if not pathlib.Path(device).exists():
+            return
+        time.sleep(0.02)
+    raise AssertionError("the device stayed")
+
+
+def ask(user, *words, wait=True):
+    asking = subprocess.Popen([client, "ask", SOCKETS, str(service_number), *map(str, words)],
+                              user=user, group=user, extra_groups=[], text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return asking.communicate(timeout=60)[0].strip() if wait else asking
+
+
+def current(generation):
+    return f"Current(Mark {{ generation: {generation}, save: {[generation] * 24} }})"
+
+
+def generation(user="gct-anna"):
+    said = ask(user, "read", 1)
+    found = re.match(r"Current\(Mark \{ generation: (\d+),", said)
+    assert found and said == current(int(found[1])), said
+    return int(found[1])
+
+
+def traces():
+    """Everything of this service on the system, and the accounts."""
+    found = set()
+    for place in ("/etc", "/usr/local", "/var/lib", "/var/cache", "/run", "/tmp", "/root", "/home"):
+        for folder, folders, files in os.walk(place):
+            folders[:] = [f for f in folders if not (folder == "/run" and f == "user")]
+            found.update(f"{folder}/{n}" for n in folders + files if "gc-counter" in n)
+    accounts = {name: pathlib.Path(name).read_text()
+                for name in ("/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow")}
+    return found, accounts, run("tpm2_getcap", "-T", f"device:{device}", "handles-nv-index")
+
+
+def digest(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def crash_and_start(more=lambda: None):
+    systemctl("kill", "--signal=KILL", "gc-counter")
+    more()
+    systemctl("reset-failed", "gc-counter", ok=None)
+    systemctl("start", "gc-counter")
+
+
+service_number = 0
+try:
+    for name in ("gct-anna", "gct-ben", "gct-other"):
+        run("useradd", "--no-create-home", "--shell", "/usr/sbin/nologin", name)
+    number = power_on()
+    device = f"/dev/tpmrm{number}"
+    clean = traces()
+    step(f"a simulated TPM behind the kernel's resource manager: {device}")
+
+    step("refused without changing anything")
+    for words in (["install"], ["install", PROGRAM, device], ["nonsense"],
+                  ["install", PROGRAM, device, "gct-nobody-has-this"],
+                  ["install", PROGRAM, f"/dev/tpm{number}", "gct-anna"],
+                  ["install", PROGRAM, "/dev/null", "gct-anna"],
+                  ["install", "/bin/false", device, "gct-anna"],
+                  ["update", PROGRAM]):
+        setup(*words, ok=False)
+        assert traces() == clean, words
+    assert "Usage" in run(SETUP, "remove", ok=False, user="gct-anna", group="gct-anna")
+
+    step("install")
+    said = setup("install", PROGRAM, device, "gct-anna", "gct-ben")
+    service_number = pwd.getpwnam("gc-counter").pw_uid
+    assert str(service_number) in said
+    assert systemctl("is-enabled", "gc-counter") == "enabled"
+    assert ask("gct-anna", "register", 1, 1) == "Done"
+    assert ask("gct-ben", "read", 1) == "Unknown"
+    assert ask("gct-ben", "register", 2, 1) == "Done"
+    for user in ("gct-other", "root"):
+        assert ask(user, "read", 1) == "Unclear", user
+    assert "Wear(3122, false)" == ask("gct-anna", "wear")
+    setup("install", PROGRAM, device, "gct-anna", ok=False)
+    assert generation() == 1
+
+    step("other users cannot reach what belongs to the service")
+    for user in ("gct-anna", "gct-other"):
+        for words in (["ls", STATE], ["cat", STATE / "counter/secret"], ["touch", STATE / "x"],
+                      ["rm", "-f", SOCKETS / "counter.sock"], ["touch", SOCKETS / "x"],
+                      ["touch", INSTALLED], ["touch", UNIT], ["touch", CONF],
+                      ["dd", f"if={device}", "count=0"], ["kill", show("MainPID")]):
+            run("env", *words, ok=False, user=user, group=user, extra_groups=[])
+    assert (SOCKETS / "counter.sock").is_socket()
+
+    step("the sandbox is really there")
+    pid = show("MainPID")
+    status = dict(re.findall(r"^(\w+):\s*(.*)$", pathlib.Path(f"/proc/{pid}/status").read_text(), re.M))
+    assert status["Uid"].split() == [str(service_number)] * 4, status["Uid"]
+    for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+        assert int(status[name], 16) == 0, name
+    assert status["NoNewPrivs"] == "1" and status["Seccomp"] == "2"
+    cards = pathlib.Path(f"/proc/{pid}/net/dev").read_text().splitlines()[2:]
+    assert [line.split(":")[0].strip() for line in cards] == ["lo"]
+    inside = ["nsenter", "-t", pid, "-m", "--"]
+    mounts = pathlib.Path(f"/proc/{pid}/mountinfo").read_text()
+    writable = {line.split()[4] for line in mounts.splitlines() if "rw" in line.split()[5].split(",")}
+    assert not writable & {"/", "/etc", "/usr", "/var", "/home", "/root"}, writable
+    assert str(STATE) in writable, writable
+    assert run(*inside, "ls", "-A", "/home") == "" == run(*inside, "ls", "-A", "/root")
+    score = run("systemd-analyze", "security", "--no-pager", "gc-counter").splitlines()[-1]
+    print(score)
+    assert float(re.search(r"(\d+\.\d+) (OK|SAFE)?", score)[1]) <= 2.0, score
+
+    step("stopped in the middle of 40 saves, with the TPM running on")
+    unheard = 0
+    for turn in range(40):
+        before = generation()
+        saving = ask("gct-anna", "advance", 1, before, before, before + 1, wait=False)
+        time.sleep(turn * 0.0007)
+        crash_and_start()
+        said = saving.communicate(timeout=60)[0].strip()
+        after = generation()
+        assert after in ((before + 1,) if said == "Done" else (before, before + 1)), (said, before, after)
+        unheard += said == "Unclear"
+    print(f"{unheard} of 40 stops came before the answer")
+    left = run("tpm2_getcap", "-T", f"device:/dev/tpm{number}", "handles-loaded-session")
+    assert left == "", f"left in the TPM: {left}"
+
+    step("the TPM loses power too")
+    for turn in range(6):
+        before = generation()
+        saving = ask("gct-anna", "advance", 1, before, before, before + 1, wait=False)
+        time.sleep(turn * 0.004)
+
+        def both():
+            cut_power()
+            assert f"/dev/tpmrm{power_on()}" == device
+        crash_and_start(both)
+        said = saving.communicate(timeout=60)[0].strip()
+        after = generation()
+        assert after in ((before + 1,) if said == "Done" else (before, before + 1)), (said, before, after)
+        assert ask("gct-ben", "read", 2) == current(1)
+
+    step("it starts again by itself after a crash")
+    old_pid = show("MainPID")
+    systemctl("kill", "--signal=KILL", "gc-counter")
+    for _ in range(200):
+        if systemctl("is-active", "gc-counter", ok=None) == "active" and show("MainPID") != old_pid:
+            break
+        time.sleep(0.1)
+    before = generation()
+
+    step("update, and a bad update")
+    newer, bad = scratch / "newer", scratch / "bad"
+    newer.write_bytes(PROGRAM.read_bytes() + b"\n newer")
+    bad.write_text('#!/bin/sh\n[ "$1" = check ] || exit 1\n')
+    newer.chmod(0o755)
+    bad.chmod(0o755)
+    settings = CONF.read_text()
+    setup("update", newer)
+    assert digest(f"/proc/{show('MainPID')}/exe") == digest(newer) != digest(PROGRAM)
+    assert generation() == before
+    assert "old one runs again" in setup("update", bad, ok=False)
+    setup("update", "/bin/false", ok=False)
+    assert digest(f"/proc/{show('MainPID')}/exe") == digest(newer)
+    assert generation() == before and CONF.read_text() == settings
+    assert sorted(p.name for p in INSTALLED.parent.iterdir()) == ["gc-counter"]
+    assert not list(UNIT.parent.glob("gc-counter.service?*"))
+
+    step("remove, and install again with the kept counter")
+    setup("remove")
+    assert systemctl("is-active", "gc-counter", ok=None) != "active"
+    assert not any(path.exists() for path in (INSTALLED.parent, UNIT, CONF, SOCKETS))
+    assert STATE.stat().st_uid == service_number and STATE.stat().st_mode & 0o777 == 0o700
+    assert "Install it again" in setup("remove", "--forget-counter", ok=False)
+    setup("install", PROGRAM, device, "gct-anna", "gct-ben")
+    assert generation() == before
+
+    step("older files are refused after an installation as well")
+    systemctl("stop", "gc-counter")
+    old = scratch / "old"
+    run("cp", "-a", STATE / "counter", old)
+    systemctl("start", "gc-counter")
+    assert ask("gct-anna", "advance", 1, before, before, before + 1) == "Done"
+    systemctl("stop", "gc-counter")
+    run("mv", STATE / "counter", scratch / "newest")
+    run("cp", "-a", old, STATE / "counter")
+    systemctl("start", "gc-counter", ok=False)
+    assert "restored from a backup" in run("journalctl", "-u", "gc-counter", "-n", "30", "-o", "cat")
+    systemctl("stop", "gc-counter")
+    shutil.rmtree(STATE / "counter")
+    run("mv", scratch / "newest", STATE / "counter")
+    systemctl("reset-failed", "gc-counter")
+    systemctl("start", "gc-counter")
+    assert generation() == before + 1
+
+    step("nothing is forgotten while the TPM is away")
+    cut_power()
+    setup("remove", "--forget-counter", ok=False)
+    assert (STATE / "counter/secret").exists()
+    assert f"/dev/tpmrm{power_on()}" == device
+    systemctl("reset-failed", "gc-counter", ok=None)
+    systemctl("start", "gc-counter")
+    assert generation() == before + 1
+
+    step("remove everything")
+    setup("remove", "--forget-counter")
+    assert traces() == clean, (traces()[0], traces()[2])
+    setup("remove")
+    setup("remove", "--forget-counter")
+    assert traces() == clean
+
+    step("an installation that fails or is interrupted leaves nothing")
+    half, copy = scratch / "half", scratch / "program"
+    shutil.copy(PROGRAM, copy)
+    half.write_text(f'#!/bin/sh\n[ "$1" != serve ] || exit 1\nexec {copy} "$@"\n')
+    half.chmod(0o755)
+    assert "undone" in setup("install", half, device, "gct-anna", ok=False)
+    assert traces() == clean, (traces()[0], traces()[2])
+    finished = 0
+    for turn in range(16):
+        going = subprocess.Popen([SETUP, "install", PROGRAM, device, "gct-anna"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(turn * 0.06)
+        going.send_signal(signal.SIGTERM)
+        if going.wait(timeout=60) == 0:
+            finished += 1
+            setup("remove", "--forget-counter")
+        assert traces() == clean, (turn, traces()[0], traces()[2])
+    print(f"{finished} of 16 were finished before the interruption")
+    # Without a chance to clean up, removing and installing again puts it right.
+    for turn in range(12):
+        going = subprocess.Popen([SETUP, "install", PROGRAM, device, "gct-anna"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.02 + turn * 0.06)
+        going.kill()
+        going.wait()
+        time.sleep(0.5)
+        setup("remove")
+        setup("install", PROGRAM, device, "gct-anna")
+        service_number = pwd.getpwnam("gc-counter").pw_uid
+        assert ask("gct-anna", "register", 1, 1) == "Done", turn
+        setup("remove", "--forget-counter")
+        assert traces() == clean, (turn, traces()[0], traces()[2])
+    print("installation test passed")
+except BaseException:
+    print(run("journalctl", "-u", "gc-counter", "-n", "40", "--no-pager", ok=None))
+    raise
+finally:
+    if UNIT.exists():
+        run("systemctl", "stop", "gc-counter", ok=None)
+    if chip:
+        chip.kill()
+        chip.wait()

@@ -13,4 +13,5 @@ description = "Generation counter kept by a simulated TPM. Qualification only; n
 [dependencies]
 gc-keyring = { path = "../.." }
 ring = "=0.17.14"
+rustix = { version = "=1.1.7", features = ["fs"] }
 tss-esapi = "=7.7.0"

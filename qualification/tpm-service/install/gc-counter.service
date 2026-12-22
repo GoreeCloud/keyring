@@ -1,0 +1,69 @@
+# Installed by setup.sh, which fills in the TPM device and its group.
+[Unit]
+Description=GoreeCloud counter service (test only)
+Wants=dev-@DEVICE@.device
+After=dev-@DEVICE@.device
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=/etc/gc-counter.conf
+# The service explains itself. The TPM library's own messages would drown that.
+Environment=TSS2_LOG=all+none
+ExecStart=/usr/local/lib/gc-counter/gc-counter serve ${STATE_DIRECTORY} ${RUNTIME_DIRECTORY} ${GC_TPM} ${GC_WARN} ${GC_STOP} $GC_ALLOWED
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+
+User=gc-counter
+Group=gc-counter
+SupplementaryGroups=@GROUP@
+UMask=0077
+# Only the service may look into the first. Everybody may knock at the second.
+StateDirectory=gc-counter
+StateDirectoryMode=0700
+RuntimeDirectory=gc-counter
+RuntimeDirectoryMode=0755
+
+# One device, one local socket, and nothing else. Do not add PrivateUsers: all
+# callers would then look like the same unknown user, and be refused.
+DevicePolicy=closed
+DeviceAllow=@TPM@ rw
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# The counter's secret must not end up in a crash dump.
+LimitCORE=0
+MemoryMax=64M
+MemorySwapMax=0
+TasksMax=8
+
+[Install]
+WantedBy=multi-user.target

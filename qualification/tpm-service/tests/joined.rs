@@ -55,6 +55,10 @@ fn ports() -> (TcpListener, TcpListener) {
     }
 }
 
+fn address(port: u16) -> String {
+    format!("swtpm:host=127.0.0.1,port={port}")
+}
+
 fn stop(child: &mut Option<Child>) {
     if let Some(mut child) = child.take() {
         child.kill().unwrap();
@@ -130,10 +134,11 @@ impl Sim {
     /// The program itself, with the write limit given.
     fn program(&self, task: &str, limit: [u64; 2], users: &[u32]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tpm-counter-service"));
-        command
-            .arg(task)
-            .arg(self.home())
-            .arg(self.port.to_string());
+        command.arg(task).arg(self.home());
+        if task == "serve" {
+            command.arg(self.home());
+        }
+        command.arg(self.port.to_string());
         command.args(limit.map(|n| n.to_string()));
         command.args(users.iter().map(u32::to_string));
         command
@@ -449,11 +454,11 @@ impl Line {
 
 /// The service on a thread, reaching the TPM over a line that can fail.
 fn serve(sim: &Sim, line: &Line) -> Client {
-    let (home, port) = (sim.home(), line.port);
+    let (home, tpm) = (sim.home(), address(line.port));
     let (tell, told) = mpsc::channel();
     thread::spawn(move || {
         let limit = WriteLimit::new(100_000, 200_000).unwrap();
-        let counter = TpmCounter::open(&home, port, limit).unwrap();
+        let counter = TpmCounter::open(&home, &tpm, limit).unwrap();
         let mut policy = Policy::new([me()]).unwrap();
         policy.changes_at_once = 10_000;
         let mut server = Server::start(&home, counter, policy).unwrap();
@@ -652,7 +657,7 @@ fn files_restored_under_a_running_service_are_noticed() {
 }
 
 #[test]
-fn set_up_happens_once_and_can_be_repeated_until_then() {
+fn setting_up_can_be_repeated_and_never_replaces_a_counter() {
     let mut sim = Sim::new();
     let counter = sim.home().join("counter");
     assert!(sim.refusal().contains("folder"));
@@ -666,17 +671,51 @@ fn set_up_happens_once_and_can_be_repeated_until_then() {
     assert_eq!(mode(&counter.join("secret")), 0o600);
     sim.power_on();
     assert!(sim.set_up());
-    assert!(!sim.set_up());
-    assert_eq!(fs::read(counter.join("secret")).unwrap(), secret);
     let client = sim.start();
     let register = Request::Register(STORE, mark(1));
     assert_eq!(client.ask(register), Ok(Answer::Done));
+    stop(&mut sim.service);
+    assert!(sim.set_up(), "it is there already");
+    assert_eq!(fs::read(counter.join("secret")).unwrap(), secret);
+    let client = sim.start();
+    let left = Ok(Answer::Wear(3_123, false));
+    assert_eq!(client.ask(Request::Wear), left, "setting up again is free");
     // A second service on the same counter does not start.
     assert!(sim.refusal().contains("Another service"));
     assert_eq!(
         client.ask(Request::Read(STORE)),
         Ok(Answer::Current(mark(1)))
     );
+}
+
+/// Forgetting is for good, and only for the counter that the files belong to.
+#[test]
+fn a_forgotten_counter_leaves_nothing_behind() {
+    let mut sim = Sim::new();
+    let counter = sim.home().join("counter");
+    assert!(sim.set_up());
+    let client = sim.start();
+    client.ask(Request::Register(STORE, mark(1))).unwrap();
+    stop(&mut sim.service);
+    let kept = sim.dir.join("kept");
+    copy(&counter, &kept);
+    let tpm = address(sim.port);
+    fs::write(counter.join("secret"), [1; 32]).unwrap();
+    assert!(TpmCounter::forget(&sim.home(), &tpm).is_err());
+    copy(&kept, &counter);
+    sim.cut_power();
+    assert!(TpmCounter::forget(&sim.home(), &tpm).is_err());
+    assert!(counter.exists());
+    sim.power_on();
+    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(()));
+    assert!(!counter.exists());
+    // Stopped halfway: the TPM has forgotten, the files are still there.
+    copy(&kept, &counter);
+    assert!(sim.refusal().contains("does not hold this counter"));
+    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(()));
+    assert!(sim.set_up(), "a new counter can be made");
+    let client = sim.start();
+    assert_eq!(client.ask(Request::Read(STORE)), Ok(Answer::Unknown));
 }
 
 #[test]
@@ -704,7 +743,7 @@ fn stores_are_counted_for_each_user() {
     let sim = Sim::new();
     assert!(sim.set_up());
     let limit = WriteLimit::new(100, 200).unwrap();
-    let mut counter = TpmCounter::open(&sim.home(), sim.port, limit).unwrap();
+    let mut counter = TpmCounter::open(&sim.home(), &address(sim.port), limit).unwrap();
     for (owner, label) in [(1, 1), (2, 2), (1, 3)] {
         let store = StoreLabel([label; 16]);
         assert_eq!(counter.register(owner, store, mark(1)), Ok(()));

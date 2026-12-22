@@ -279,6 +279,9 @@ fn the_index_secret_is_required_and_never_locks_the_tpm() {
 fn only_a_simulator_address_is_accepted() {
     for address in [
         "device:/dev/tpmrm0",
+        "device:/dev/null",
+        "device:/dev/tpm0",
+        "device:/dev/../dev/tpmrm0",
         "tabrmd:",
         "swtpm:host=10.0.0.1,port=1",
         "swtpm:host=127.0.0.1",
@@ -318,6 +321,23 @@ fn a_second_user_is_kept_out() {
     );
     drop(ledger);
     assert!(sim.open().is_ok());
+}
+
+#[test]
+fn a_counter_is_only_removed_with_its_own_secret() {
+    let sim = Sim::new();
+    drop(sim.set_up());
+    let mut wrong = TpmCell::simulated(&sim.address(), INDEX, &[0x42; 32]).unwrap();
+    assert_eq!(wrong.remove(), Err(CellError::Unavailable));
+    drop(wrong);
+    assert!(sim.open().is_ok());
+    assert_eq!(sim.cell().remove(), Ok(()));
+    assert_eq!(error(sim.open()), LedgerError::CellMissing);
+    assert_eq!(sim.cell().remove(), Err(CellError::Missing));
+    // One that was made but never written can be removed too.
+    sim.cell().create().unwrap();
+    assert_eq!(sim.cell().remove(), Ok(()));
+    assert_eq!(sim.cell().create(), Ok(()));
 }
 
 /// The measurement that matters for wear: TPM writes for each kind of request.
