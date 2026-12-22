@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends swtpm swtpm-tools tpm2-tools libtss2-dev pkg-config "linux-modules-extra-$(uname -r)"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends swtpm swtpm-tools tpm2-tools libtss2-dev pkg-config
       - run: sudo modprobe tpm_vtpm_proxy
       - run: rustup toolchain install 1.99.1 --profile minimal
       - run: cargo +1.99.1 build --locked
