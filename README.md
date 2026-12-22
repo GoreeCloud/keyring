@@ -1,2 +1,15 @@
-# keyring
-Planning baseline for GoreeCloud Keyring, an open-source Rust system keyring and hardware trust platform. Planned TPM 2.0, secure hardware providers, Secret Service, key lifecycle, attestation, recovery, native clients, self-hosted management, CLI, API and scoped MCP. No production security functionality implemented.
+# GoreeCloud Keyring
+
+Hardware-rooted trust. Protected secrets. Complete control.
+
+**Experimental synthetic foundation only. No production security operations.**
+Keyring is planned as a native open-source system keyring and provider-backed
+cryptographic trust platform. The first Rust candidate implements only a
+metadata eligibility predicate and fixed public fixture CLI. It does not accept
+secret material, read files, call TPMs, perform cryptography, open network
+listeners, authenticate peers or authorize actual operations. Do not use it to
+protect real resources. All eligibility inputs, including presence and time,
+are synthetic. No release has been qualified.
+
+Run `cargo test --locked --offline` and `cargo run --locked --offline -- status`.
+See [security boundary](docs/BOUNDARY.md). Apache-2.0 first-party code.
