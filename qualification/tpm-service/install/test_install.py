@@ -560,6 +560,17 @@ try:
         going.wait()
         time.sleep(0.3)
 
+    # Two moments that are too short to hit by chance: the program is gone but the
+    # counter is not, and the newest files are moved away.
+    attempt("begin")
+    setup("remove")
+    attempt("cancel")
+    assert traces() == clean, (traces()[0], traces()[2])
+    attempt("begin")
+    systemctl("stop", "gc-counter")
+    run("mv", STATE / "counter", NOTES / "newest")
+    attempt("cancel")
+    assert traces() == clean, (traces()[0], traces()[2])
     cancelled = 0
     for turn in range(12):
         cut_off("begin", 0.1 + turn * 0.12)
