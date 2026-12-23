@@ -297,6 +297,19 @@ try:
     systemctl("start", "gc-counter")
     assert generation() == before + 1
 
+    step("nor while the TPM refuses")
+    secret = STATE / "counter/secret"
+    good = secret.read_bytes()
+    systemctl("stop", "gc-counter")
+    secret.write_bytes(bytes(32))
+    assert "Nothing was removed" in setup("remove", "--forget-counter", ok=False)
+    assert secret.exists() and UNIT.exists() and INSTALLED.exists()
+    systemctl("stop", "gc-counter")
+    secret.write_bytes(good)
+    systemctl("reset-failed", "gc-counter", ok=None)
+    systemctl("start", "gc-counter")
+    assert generation() == before + 1
+
     step("remove everything")
     setup("remove", "--forget-counter")
     assert traces() == clean, (traces()[0], traces()[2])

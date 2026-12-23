@@ -47,7 +47,7 @@ The service has no special rights, no network, and access to one device: the TPM
 - The sandbox is checked on the running service, not only in the file.
 - The service is killed 40 times around a save, with the TPM running on. Most stops come before the answer. Every confirmed save survives, and nothing is left behind in the TPM.
 - The TPM loses power together with the service, six times.
-- Update, a bad update, removal, installing again with the kept counter, restored old files, and a TPM that is away.
+- Update, a bad update, removal, installing again with the kept counter, restored old files, and a TPM that is away or refuses.
 - After removing everything, the files, accounts and TPM contents are as they were before. The same holds after installations that failed or were cut off at 28 different moments.
 
 ## Limits
