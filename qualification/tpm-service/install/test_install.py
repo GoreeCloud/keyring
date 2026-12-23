@@ -77,8 +77,9 @@ def power_on():
                                  f"dir={chip_folder}"], stdout=out, stderr=out)
     for _ in range(300):
         found = re.search(r"/dev/tpm(\d+)", log.read_text())
-        if found and pathlib.Path(f"/dev/tpmrm{found[1]}").exists():
-            run("udevadm", "settle")
+        made = pathlib.Path(f"/dev/tpmrm{found[1]}") if found else None
+        # udev gives it to its group a moment after it appears.
+        if made and made.exists() and made.stat().st_gid != 0:
             return found[1]
         assert chip.poll() is None, log.read_text()
         time.sleep(0.02)
@@ -132,6 +133,8 @@ def digest(path):
 def crash_and_start(more=lambda: None):
     systemctl("kill", "--signal=KILL", "gc-counter")
     more()
+    # It may be waiting to start again by itself. That has its own test.
+    systemctl("stop", "gc-counter", ok=None)
     systemctl("reset-failed", "gc-counter", ok=None)
     systemctl("start", "gc-counter")
 
