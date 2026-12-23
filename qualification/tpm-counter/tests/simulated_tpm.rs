@@ -63,28 +63,39 @@ impl Sim {
     }
 
     fn start(&mut self) {
-        let child = Command::new("swtpm")
-            .args(["socket", "--tpm2", "--flags", "not-need-init,startup-clear"])
-            .arg("--tpmstate")
-            .arg(format!("dir={}", self.dir.join("tpm").display()))
-            .arg("--server")
-            .arg(format!("type=tcp,port={},disconnect", self.port))
-            .arg("--ctrl")
-            .arg(format!("type=tcp,port={}", self.port + 1))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.child = Some(child);
-        for _ in 0..200 {
-            let running = self.child.as_mut().unwrap().try_wait().unwrap().is_none();
-            assert!(running, "the simulator stopped at once");
-            if TcpStream::connect(("127.0.0.1", self.port + 1)).is_ok() {
-                return;
+        let mut said = String::new();
+        // Its port can still be busy for a moment. That has nothing to do with
+        // what is tested, so it may try again.
+        for _ in 0..5 {
+            let child = Command::new("swtpm")
+                .args(["socket", "--tpm2", "--flags", "not-need-init,startup-clear"])
+                .arg("--tpmstate")
+                .arg(format!("dir={}", self.dir.join("tpm").display()))
+                .arg("--server")
+                .arg(format!("type=tcp,port={},disconnect", self.port))
+                .arg("--ctrl")
+                .arg(format!("type=tcp,port={}", self.port + 1))
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            self.child = Some(child);
+
+            for _ in 0..200 {
+                if self.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+                    let done = self.child.take().unwrap().wait_with_output().unwrap();
+                    said = String::from_utf8_lossy(&done.stderr).into_owned();
+                    break;
+                }
+                if TcpStream::connect(("127.0.0.1", self.port + 1)).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            self.cut_power();
+            std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("the simulator did not start");
+        panic!("the simulator did not start: {said}");
     }
 
     /// Cut the power: no shutdown command, no warning.
