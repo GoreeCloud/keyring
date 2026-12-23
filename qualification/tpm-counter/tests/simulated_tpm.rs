@@ -1,6 +1,7 @@
 //! The ledger against a simulated TPM (swtpm). Needs swtpm and tpm2-tools.
 //! Tests named `limit_` record a weakness that was observed, not a success.
 use keyring_core::generation::{Mark, Refusal, StoreLabel};
+use keyring_tpm_counter_qualification::device::{name_of, Access};
 use keyring_tpm_counter_qualification::ledger::{Ledger, LedgerError, WriteLimit};
 use keyring_tpm_counter_qualification::tpm::{ConnectError, TpmCell};
 use keyring_tpm_counter_qualification::{Cell, CellError, Digest};
@@ -407,6 +408,41 @@ fn a_counter_without_its_secret_can_be_discarded_deliberately() {
     let define = ["-C", "o", "-s", "32", "-a", ours, "-p", "x", &number];
     assert!(sim.tool("tpm2_nvdefine", &define));
     assert_eq!(stranger().discard(), Ok(()));
+}
+
+/// A TPM with hardware behind it is only used if a person has named it, so the
+/// name must belong to one TPM and stay with it.
+#[test]
+fn a_tpm_has_a_name_of_its_own_that_stays() {
+    let (mut sim, other) = (Sim::new(), Sim::new());
+    let name = name_of(&sim.address()).unwrap();
+    let hex = name.strip_prefix("tpm-").unwrap();
+    assert!(hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(name_of(&other.address()).unwrap(), name);
+    drop(sim.set_up());
+    sim.cut_power();
+    sim.start();
+    // More often than the TPM has room for keys: none may stay behind.
+    for _ in 0..8 {
+        assert_eq!(name_of(&sim.address()).unwrap(), name);
+    }
+    assert!(sim.open().is_ok(), "asking changes nothing");
+    assert!(sim.tool("tpm2_clear", &["-c", "p"]));
+    assert_eq!(name_of(&sim.address()).unwrap(), name, "cleared");
+
+    assert!(Access::named(&sim.address(), &name).is_ok());
+    let refused = Err(ConnectError::OtherTpm);
+    for wrong in ["", "tpm-", hex, &name[..19], &format!("{name}0")] {
+        assert_eq!(Access::named(&sim.address(), wrong), refused, "{wrong}");
+    }
+    assert_eq!(Access::named(&other.address(), &name), refused);
+    sim.cut_power();
+    let gone = Access::named(&sim.address(), &name);
+    assert_eq!(gone, Err(ConnectError::Unavailable));
+    for no_tpm in ["device:/dev/null", "device:/dev/tpm0", "tabrmd:"] {
+        let refused = Access::named(no_tpm, &name);
+        assert_eq!(refused, Err(ConnectError::NotASimulator), "{no_tpm}");
+    }
 }
 
 /// The measurement that matters for wear: TPM writes for each kind of request.

@@ -1,6 +1,6 @@
 # Installed by setup.sh, which fills in the TPM device and its group.
 [Unit]
-Description=GoreeCloud counter service (test only)
+Description=GoreeCloud counter service (test only, for made-up data)
 Wants=dev-@DEVICE@.device
 After=dev-@DEVICE@.device
 StartLimitIntervalSec=60
@@ -12,7 +12,7 @@ NotifyAccess=main
 EnvironmentFile=/etc/gc-counter.conf
 # The service explains itself. The TPM library's own messages would drown that.
 Environment=TSS2_LOG=all+none
-ExecStart=/usr/local/lib/gc-counter/gc-counter serve ${STATE_DIRECTORY} ${RUNTIME_DIRECTORY} ${GC_TPM} ${GC_WARN} ${GC_STOP} $GC_ALLOWED
+ExecStart=/usr/local/lib/gc-counter/gc-counter $GC_NAMED serve ${STATE_DIRECTORY} ${RUNTIME_DIRECTORY} ${GC_TPM} ${GC_WARN} ${GC_STOP} $GC_ALLOWED
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=30

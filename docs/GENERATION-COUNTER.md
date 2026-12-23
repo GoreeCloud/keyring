@@ -21,11 +21,11 @@ Every other call is refused and changes nothing. A counter that wears out also r
 
 ## Simulated TPM
 
-[A separate qualification crate](../qualification/tpm-counter/README.md) keeps these rules in a simulated TPM. It resists restored files. Each Vault save makes one TPM write, and the industry minimum for a TPM's lifetime is small, so the counter tracks its writes, warns early and stops at a limit. Nothing here has touched a real TPM.
+[A separate qualification crate](../qualification/tpm-counter/README.md) keeps these rules in a simulated TPM. It resists restored files. Each Vault save makes one TPM write, and the industry minimum for a TPM's lifetime is small, so the counter tracks its writes, warns early and stops at a limit. It ran [once on a real TPM](../qualification/tpm-counter/README.md#once-on-a-real-tpm), with made-up data.
 
 ## Service
 
-[A small local service](../qualification/counter-service/README.md) answers several users of one machine and keeps their stores apart. The kernel tells it which user is asking. It cannot tell apart two programs of the same user. [Joined with the simulated TPM](../qualification/tpm-service/README.md), it keeps every confirmed change when it is killed or the TPM loses power. [An installer](../qualification/tpm-service/install/README.md) is tested on throwaway machines. [Recovery from a lost counter](../qualification/tpm-service/install/RECOVERY.md) has been tried there as well. All of this is for tests only.
+[A small local service](../qualification/counter-service/README.md) answers several users of one machine and keeps their stores apart. The kernel tells it which user is asking. It cannot tell apart two programs of the same user. [Joined with the simulated TPM](../qualification/tpm-service/README.md), it keeps every confirmed change when it is killed or the TPM loses power. [An installer](../qualification/tpm-service/install/README.md) is tested on throwaway machines. It refuses a real TPM unless the owner has named exactly that one. [Recovery from a lost counter](../qualification/tpm-service/install/RECOVERY.md) has been tried there as well. All of this is for tests only.
 
 ## Machines without a TPM
 
@@ -33,13 +33,13 @@ A hosted server never opens a chamber. It only stores the sealed files, and need
 
 Still open: devices that open chambers but have no TPM, such as phones, and one chamber shared by several devices, because each counter only knows the saves made through it.
 
-## Proposals for the first real TPM
+## Decisions for the first real TPM
 
-These wait for the owner's decision. [One short trial](../qualification/real-tpm-trial/README.md) with made-up data went well on one real TPM. The service and its installer refuse one.
+The owner accepted these on December 23, 2026. They do not approve putting the service on a computer.
 
-| Question | Proposal | Reason |
+| Question | Decision | Reason |
 | --- | --- | --- |
-| Who holds the TPM owner's authority? | Leave it as it is, which on Linux usually means that root can use it | Only root and the TPM's group can reach the device, and root can already read the counter's secret. A password there would add little, and other software that uses the TPM would need it too. |
+| Who holds the TPM owner's authority? | Leave it as it is, which on Linux usually means that root can use it | Only root and the TPM's group can reach the device, and root can already read the counter's secret. A password there would add little, and other software that uses the TPM would need it too. This holds only while no ordinary account is in that group, so the installer refuses otherwise. |
 | Which write limit? | Warn at 2,500 writes and stop at 3,125, unless the maker gives a figure | It is the least that the industry profile requires. A person can raise it later. |
 | What about writes made before? | Unknown, so count only our own | A TPM does not report its wear. |
 | What if the counter is lost? | Restore each chamber from a copy, by a person's decision | It has been tried in simulation. |

@@ -19,6 +19,7 @@ The counter itself needs no backup. An older copy of it is useless, because the 
 | "The counter's files are older than the TPM says" | Files were restored from a backup, or are damaged | B |
 | "The TPM still holds a counter, but its files are not here" | The disk was lost or replaced | C |
 | None, it is a new computer | The old computer is gone | D |
+| "This is not the TPM that was named" | A real TPM that had been named was replaced, usually with the main board | [Install again with the new name](README.md#a-real-tpm) |
 | "The TPM does not answer" | Often only for a moment. Restart the computer before you do anything else | |
 
 If a chamber refuses more saves because the write limit is reached, see [the limit](#the-write-limit-is-reached). Nothing is lost then.
@@ -35,6 +36,8 @@ As root, in this folder:
 ```
 
 **B. The files are too old.** First look for the newest `/var/lib/gc-counter/counter`. If you moved or replaced it a moment ago, put it back and start the service: nothing else is needed. If it is gone, use the two commands of case A.
+
+With a real TPM, add `--real-tpm <name>` after `install` and `discard-lost-counter`.
 
 **C. The disk was lost.** Be sure that the files are gone for good, because this cannot be undone:
 

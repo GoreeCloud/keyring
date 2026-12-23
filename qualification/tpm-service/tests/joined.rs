@@ -7,6 +7,7 @@ use keyring_counter_service::server::Server;
 use keyring_counter_service::service::Policy;
 use keyring_counter_service::wire::{Answer, Request};
 use keyring_counter_service::Counter;
+use keyring_tpm_counter_qualification::device::Access;
 use keyring_tpm_counter_qualification::ledger::WriteLimit;
 use keyring_tpm_service::TpmCounter;
 use std::collections::BTreeSet;
@@ -68,8 +69,8 @@ fn listening(port: u16) -> bool {
     })
 }
 
-fn address(port: u16) -> String {
-    format!("swtpm:host=127.0.0.1,port={port}")
+fn address(port: u16) -> Access {
+    Access::simulated(&format!("swtpm:host=127.0.0.1,port={port}")).unwrap()
 }
 
 fn stop(child: &mut Option<Child>) {

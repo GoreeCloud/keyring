@@ -1,6 +1,6 @@
 # Generation counter in a simulated TPM
 
-Qualification only. It refuses any address except a TPM simulator on the same machine. Do not adapt it to a real TPM without the review listed below.
+Qualification only, for made-up data. It uses a simulated TPM on the same machine. A TPM with hardware behind it is refused, except the one that its owner has named.
 
 ## Design
 
@@ -53,6 +53,22 @@ If power fails during the first set-up, opening reports a missing TPM value. Run
 - **The caller** is a plain number here. The service gets it from the Linux kernel.
 - **Losing the TPM** makes chambers refuse to open until a person deliberately restores a backup. Backups must exist before a real TPM is used.
 - Simulated power cuts say nothing certain about real hardware.
+
+## The name of a TPM
+
+Every TPM has a key built into it, the endorsement key, whose seed never leaves it. The first 16 digits of that key's own digest are the TPM's name here, such as `tpm-0123456789abcdef`. No other TPM has the same one, and it stays when the TPM is cleared. Asking for it writes nothing.
+
+The name identifies the computer, so treat it like a serial number and do not publish it.
+
+## Once on a real TPM
+
+On December 23, 2026, with its owner's approval, the counter ran on a laptop with a TPM in its firmware, with made-up data. The program for this was removed again; it is in the history, at 7765520.
+
+- The counter survived a real restart. Older files were refused, and all 17 writes were counted.
+- A save took about 75 milliseconds, at most 81.
+- What others keep in that TPM was unchanged, and the counter was removed.
+
+This was one TPM and one restart. It did not try the service, its installer or a power cut.
 
 ## Before a real TPM
 

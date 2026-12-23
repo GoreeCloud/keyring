@@ -5,11 +5,12 @@
 //! before the next request is answered, so no later question can be answered
 //! with a state that then changes.
 //!
-//! Qualification only, against a simulated TPM.
+//! Qualification only.
 #![forbid(unsafe_code)]
 
 use keyring_core::generation::{Mark, StoreLabel};
 use keyring_counter_service::{Counter, Fault};
+use keyring_tpm_counter_qualification::device::Access;
 use keyring_tpm_counter_qualification::ledger::{Ledger, LedgerError, WriteLimit};
 use keyring_tpm_counter_qualification::tpm::{ConnectError, TpmCell};
 use keyring_tpm_counter_qualification::CellError;
@@ -19,11 +20,20 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// A number for tests. A real one must be chosen so that nothing else uses it.
-pub const INDEX: u32 = 0x0180_4743;
+const INDEX: u32 = 0x0180_4743;
 
-/// A test program must not touch a real TPM, whoever runs it.
-pub const ONLY_SIMULATED: &str = "There is no simulated TPM at this place. This test program \
-     accepts no other.";
+/// Why a TPM is not used, or does not work.
+pub fn why_not(error: ConnectError) -> String {
+    match error {
+        ConnectError::NotASimulator => {
+            "There is no simulated TPM at this place. This test program uses another one only \
+             if its owner has named it."
+        }
+        ConnectError::OtherTpm => "This is not the TPM that was named. Nothing was changed.",
+        ConnectError::Unavailable => "The TPM does not answer.",
+    }
+    .into()
+}
 
 /// The disk was lost or replaced, but not the TPM.
 pub const LOST: &str = "The TPM still holds a counter, but its files are not here. Nothing was \
@@ -31,7 +41,7 @@ pub const LOST: &str = "The TPM still holds a counter, but its files are not her
 
 pub struct TpmCounter {
     folder: PathBuf,
-    tpm: String,
+    tpm: Access,
     limit: WriteLimit,
     ledger: Option<Ledger<TpmCell>>,
     /// The last trouble reported, so that one fault does not fill the log.
@@ -71,22 +81,19 @@ fn check(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cell(folder: &Path, tpm: &str) -> Result<TpmCell, String> {
+fn cell(folder: &Path, tpm: &Access) -> Result<TpmCell, String> {
     let mut secret = [0; 32];
     let mut file =
         File::open(folder.join("secret")).map_err(failed("The counter's secret is missing"))?;
     file.read_exact(&mut secret)
         .map_err(failed("The counter's secret is damaged"))?;
-    TpmCell::simulated(tpm, INDEX, &secret).map_err(|error| match error {
-        ConnectError::NotASimulator => ONLY_SIMULATED.into(),
-        ConnectError::Unavailable => "The TPM does not answer.".into(),
-    })
+    TpmCell::open(tpm, INDEX, &secret).map_err(why_not)
 }
 
 impl TpmCounter {
     /// Make the counter, unless it is there already. If it is interrupted it
     /// can simply be repeated.
-    pub fn set_up(home: &Path, tpm: &str, limit: WriteLimit) -> Result<(), String> {
+    pub fn set_up(home: &Path, tpm: &Access, limit: WriteLimit) -> Result<(), String> {
         let folder = home.join("counter");
         match DirBuilder::new().mode(0o700).create(&folder) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
@@ -139,7 +146,7 @@ impl TpmCounter {
     /// relied on it can then only be opened after a deliberate recovery. If it
     /// is interrupted it can simply be repeated. Says how often it had written to
     /// the TPM, if that is known.
-    pub fn forget(home: &Path, tpm: &str) -> Result<Option<u64>, String> {
+    pub fn forget(home: &Path, tpm: &Access) -> Result<Option<u64>, String> {
         let folder = home.join("counter");
         check(&folder)?;
         let limit = WriteLimit::profile_minimum();
@@ -156,27 +163,24 @@ impl TpmCounter {
     }
 
     /// Clear a counter from the TPM although its files and its secret are gone.
-    pub fn discard_lost(tpm: &str) -> Result<(), String> {
-        let cell = TpmCell::simulated(tpm, INDEX, &[0; 32]);
-        match cell.map(|mut cell| cell.discard()) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(CellError::Missing)) => Err("The TPM holds no counter.".into()),
-            Ok(Err(CellError::Unavailable)) => Err(
-                "This is not a counter of this service, or the TPM does not answer. \
-                     Nothing was changed."
-                    .into(),
-            ),
-            Err(ConnectError::NotASimulator) => Err(ONLY_SIMULATED.into()),
-            Err(ConnectError::Unavailable) => Err("The TPM does not answer.".into()),
-        }
+    pub fn discard_lost(tpm: &Access) -> Result<(), String> {
+        let mut cell = TpmCell::open(tpm, INDEX, &[0; 32]).map_err(why_not)?;
+        cell.discard().map_err(|error| match error {
+            CellError::Missing => "The TPM holds no counter.".into(),
+            CellError::Unavailable => {
+                "This is not a counter of this service, or the TPM does not answer. Nothing \
+                 was changed."
+                    .into()
+            }
+        })
     }
 
-    pub fn open(home: &Path, tpm: &str, limit: WriteLimit) -> Result<Self, String> {
+    pub fn open(home: &Path, tpm: &Access, limit: WriteLimit) -> Result<Self, String> {
         let folder = home.join("counter");
         check(&folder)?;
         let mut counter = Self {
             folder,
-            tpm: tpm.into(),
+            tpm: tpm.clone(),
             limit,
             ledger: None,
             told: String::new(),

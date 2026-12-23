@@ -2,15 +2,16 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.8 |
-| Last edited | 2026-12-23T07:28:13+00:00 |
+| Internal document revision | rev.9 |
+| Last edited | 2026-12-23T07:46:55+00:00 |
 | External document version | Not assigned |
 
 There is no release, package or deployment. Everything below uses synthetic data or a simulated TPM.
 
 ## 2026-12-23
 
-- Added one short trial for a real TPM, in a package of its own. It went well once, across a real restart. The service and its installer still refuse real TPMs.
+- The installer and the service accept one real TPM if its owner has named exactly that one, and check the name each time they start. Every other real TPM is still refused.
+- Tried the counter once on a real TPM, across a restart, with made-up data. The package for this was removed again, with the build option that accepted any TPM.
 
 ## 2026-12-22
 
