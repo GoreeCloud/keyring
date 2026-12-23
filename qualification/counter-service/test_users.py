@@ -50,7 +50,8 @@ def power_on():
 
 
 def tpm_service(task, *users):
-    return as_user(SERVICE, task, home, PORT, 2500, 3125, *users, run=tpm_program)
+    folders = [home, home] if task == "serve" else [home]
+    return as_user(SERVICE, task, *folders, PORT, 2500, 3125, *users, run=tpm_program)
 
 
 def refused(user, *words):

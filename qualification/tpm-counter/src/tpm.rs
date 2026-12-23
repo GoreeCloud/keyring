@@ -4,6 +4,7 @@
 //! secret is not sent and a forged answer is refused. Creating and removing the
 //! index needs the TPM owner's authority, which this module does not protect.
 
+use crate::device::simulated_only;
 use crate::{Cell, CellError, Digest};
 use std::str::FromStr;
 use tss_esapi::attributes::{NvIndexAttributesBuilder, SessionAttributesBuilder};
@@ -16,11 +17,10 @@ use tss_esapi::structures::{Auth, MaxNvBuffer, NvPublicBuilder, SymmetricDefinit
 use tss_esapi::{Context, TctiNameConf};
 
 const SIZE: usize = 32;
-const SIMULATOR: &str = "swtpm:host=127.0.0.1,port=";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectError {
-    /// This code has only been tested against a simulator on this machine.
+    /// This code has only been tested with simulated TPMs on this machine.
     NotASimulator,
     Unavailable,
 }
@@ -36,16 +36,9 @@ fn unavailable<E>(_: E) -> CellError {
 }
 
 impl TpmCell {
-    /// Only a simulator address is accepted. A real TPM needs a review first.
+    /// Only a simulated TPM is accepted. A real TPM needs a review first.
     pub fn simulated(address: &str, index: u32, secret: &[u8; 32]) -> Result<Self, ConnectError> {
-        // The whole address must match, and only the checked port is passed on.
-        let port = address
-            .strip_prefix(SIMULATOR)
-            .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|port| port.parse::<u16>().ok())
-            .filter(|port| *port != 0)
-            .ok_or(ConnectError::NotASimulator)?;
-        let address = format!("{SIMULATOR}{port}");
+        let address = simulated_only(address)?;
         let connect = || -> tss_esapi::Result<Self> {
             Ok(Self {
                 context: Context::new(TctiNameConf::from_str(&address)?)?,
@@ -78,6 +71,22 @@ impl TpmCell {
                 context.nv_define_space(Provision::Owner, Some(auth), public)
             })
             .map(drop)
+            .map_err(unavailable)
+    }
+
+    /// Remove the index, and with it the counter, for good. Refused unless the
+    /// secret opens it, so that nobody else's is removed by mistake.
+    pub fn remove(&mut self) -> Result<(), CellError> {
+        match self.read() {
+            // Defined but never written: nothing to open, and nothing to lose.
+            Ok(_) | Err(CellError::Missing) => {}
+            Err(error) => return Err(error),
+        }
+        let handle = self.handle()?;
+        self.context
+            .execute_with_session(Some(AuthSession::Password), |context| {
+                context.nv_undefine_space(Provision::Owner, handle)
+            })
             .map_err(unavailable)
     }
 

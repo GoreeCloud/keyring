@@ -29,3 +29,20 @@ jobs:
         working-directory: qualification/counter-service
       - name: Test with different real users
         run: sudo timeout 120 python3 -I ../counter-service/test_users.py ../counter-service/target/debug/counter-service target/debug/tpm-counter-service
+  # The runner is a virtual machine that is deleted afterwards.
+  installation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends swtpm swtpm-tools tpm2-tools libtss2-dev pkg-config
+      - run: sudo modprobe tpm_vtpm_proxy
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: cargo +1.99.1 build --locked
+        working-directory: qualification/counter-service
+      - run: cargo +1.99.1 build --locked
+        working-directory: qualification/tpm-service
+      - name: Install, break, update and remove
+        run: sudo GC_THROWAWAY_MACHINE=yes timeout 900 python3 -I qualification/tpm-service/install/test_install.py qualification/tpm-service/target/debug/tpm-counter-service qualification/counter-service/target/debug/counter-service

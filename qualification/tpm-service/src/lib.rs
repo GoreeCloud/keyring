@@ -11,7 +11,8 @@
 use keyring_core::generation::{Mark, StoreLabel};
 use keyring_counter_service::{Counter, Fault};
 use keyring_tpm_counter_qualification::ledger::{Ledger, LedgerError, WriteLimit};
-use keyring_tpm_counter_qualification::tpm::TpmCell;
+use keyring_tpm_counter_qualification::tpm::{ConnectError, TpmCell};
+use keyring_tpm_counter_qualification::CellError;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -20,9 +21,13 @@ use std::path::{Path, PathBuf};
 /// A number for tests. A real one must be chosen so that nothing else uses it.
 const INDEX: u32 = 0x0180_4743;
 
+/// A test program must not touch a real TPM, whoever runs it.
+pub const ONLY_SIMULATED: &str = "There is no simulated TPM at this place. This test program \
+     accepts no other.";
+
 pub struct TpmCounter {
     folder: PathBuf,
-    port: u16,
+    tpm: String,
     limit: WriteLimit,
     ledger: Option<Ledger<TpmCell>>,
     /// The last trouble reported, so that one fault does not fill the log.
@@ -62,19 +67,22 @@ fn check(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cell(folder: &Path, port: u16) -> Result<TpmCell, String> {
+fn cell(folder: &Path, tpm: &str) -> Result<TpmCell, String> {
     let mut secret = [0; 32];
     let mut file =
         File::open(folder.join("secret")).map_err(failed("The counter's secret is missing"))?;
     file.read_exact(&mut secret)
         .map_err(failed("The counter's secret is damaged"))?;
-    let address = format!("swtpm:host=127.0.0.1,port={port}");
-    TpmCell::simulated(&address, INDEX, &secret).map_err(|_| "The TPM does not answer.".into())
+    TpmCell::simulated(tpm, INDEX, &secret).map_err(|error| match error {
+        ConnectError::NotASimulator => ONLY_SIMULATED.into(),
+        ConnectError::Unavailable => "The TPM does not answer.".into(),
+    })
 }
 
 impl TpmCounter {
-    /// Make the counter once. If it is interrupted it can simply be repeated.
-    pub fn set_up(home: &Path, port: u16, limit: WriteLimit) -> Result<(), String> {
+    /// Make the counter, unless it is there already. If it is interrupted it
+    /// can simply be repeated.
+    pub fn set_up(home: &Path, tpm: &str, limit: WriteLimit) -> Result<(), String> {
         let folder = home.join("counter");
         match DirBuilder::new().mode(0o700).create(&folder) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
@@ -105,7 +113,10 @@ impl TpmCounter {
             };
             write().map_err(failed("The counter's secret cannot be made"))?;
         }
-        let mut cell = cell(&folder, port)?;
+        if Ledger::open(&folder, cell(&folder, tpm)?, limit).is_ok() {
+            return Ok(());
+        }
+        let mut cell = cell(&folder, tpm)?;
         // It may be there from an earlier try. If it is somebody else's, the
         // secret does not fit and the next step fails.
         let _ = cell.create();
@@ -114,12 +125,27 @@ impl TpmCounter {
             .map_err(explain)
     }
 
-    pub fn open(home: &Path, port: u16, limit: WriteLimit) -> Result<Self, String> {
+    /// Delete the counter for good, in the TPM first and then its files. What
+    /// relied on it can then only be opened after a deliberate recovery. If it
+    /// is interrupted it can simply be repeated.
+    pub fn forget(home: &Path, tpm: &str) -> Result<(), String> {
+        let folder = home.join("counter");
+        check(&folder)?;
+        match cell(&folder, tpm)?.remove() {
+            Ok(()) | Err(CellError::Missing) => {}
+            Err(CellError::Unavailable) => {
+                return Err("The TPM did not remove the counter. Nothing was changed.".into());
+            }
+        }
+        fs::remove_dir_all(&folder).map_err(failed("The counter's files cannot be removed"))
+    }
+
+    pub fn open(home: &Path, tpm: &str, limit: WriteLimit) -> Result<Self, String> {
         let folder = home.join("counter");
         check(&folder)?;
         let mut counter = Self {
             folder,
-            port,
+            tpm: tpm.into(),
             limit,
             ledger: None,
             told: String::new(),
@@ -129,7 +155,7 @@ impl TpmCounter {
     }
 
     fn reopen(&mut self) -> Result<(), String> {
-        let cell = cell(&self.folder, self.port)?;
+        let cell = cell(&self.folder, &self.tpm)?;
         self.ledger = Some(Ledger::open(&self.folder, cell, self.limit).map_err(explain)?);
         Ok(())
     }

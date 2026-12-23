@@ -7,6 +7,7 @@
 //! Qualification only, against a simulated TPM. See `README.md` for limits.
 #![forbid(unsafe_code)]
 
+pub mod device;
 pub mod ledger;
 pub mod tpm;
 
