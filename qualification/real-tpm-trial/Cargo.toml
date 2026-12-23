@@ -1,0 +1,21 @@
+[package]
+name = "keyring-real-tpm-trial"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+description = "One short trial of the counter on a real TPM, with made-up data."
+
+[[bin]]
+name = "real-tpm-trial"
+path = "src/main.rs"
+
+# A package of its own, so that no other program is ever built for a real TPM.
+[workspace]
+
+[dependencies]
+gc-keyring = { path = "../.." }
+keyring-counter-service = { path = "../counter-service" }
+keyring-tpm-counter-qualification = { path = "../tpm-counter", features = ["real-tpm"] }
+keyring-tpm-service = { path = "../tpm-service" }

@@ -10,6 +10,10 @@ description = "Generation counter kept by a simulated TPM. Qualification only; n
 # Standalone on purpose: the TPM libraries are not dependencies of Keyring.
 [workspace]
 
+[features]
+# Also accept a TPM with hardware behind it. Only for `../real-tpm-trial`.
+real-tpm = []
+
 [dependencies]
 gc-keyring = { path = "../.." }
 ring = "=0.17.14"

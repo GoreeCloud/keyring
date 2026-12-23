@@ -1,5 +1,6 @@
 //! Which TPMs may be used: only simulated ones on this machine. A real TPM needs
-//! a review and its owner's approval first. Nothing here contacts a TPM.
+//! a review and its owner's approval first, and a build with the feature
+//! `real-tpm`, which only the trial package asks for. Nothing here contacts a TPM.
 
 use crate::tpm::ConnectError;
 use rustix::fs::{major, minor};
@@ -14,27 +15,31 @@ const DEVICE: &str = "device:/dev/";
 /// makes one. `name` must be the resource manager's device, `tpmrm` and a
 /// number: without a resource manager, broken connections fill the TPM.
 fn is_virtual(name: &str, node: &Path, sys: &Path) -> bool {
+    described(name, node, sys) == Some(true)
+}
+
+/// The same, but `Some(false)` for a TPM with hardware behind it.
+fn described(name: &str, node: &Path, sys: &Path) -> Option<bool> {
     let number = name.strip_prefix("tpmrm").unwrap_or_default();
     if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let check = || {
-        let sys = sys.canonicalize().ok()?;
-        let known = sys.join("class/tpmrm").join(name).canonicalize().ok()?;
-        let number = fs::read_to_string(known.join("dev")).ok()?;
-        let node = fs::symlink_metadata(node).ok()?;
-        // The file in /dev must be the device that the kernel describes.
-        let same = number.trim_end() == format!("{}:{}", major(node.rdev()), minor(node.rdev()));
-        let virtual_ = known.starts_with(sys.join("devices/virtual"));
-        Some(node.file_type().is_char_device() && same && virtual_)
-    };
-    check().unwrap_or(false)
+    let sys = sys.canonicalize().ok()?;
+    let known = sys.join("class/tpmrm").join(name).canonicalize().ok()?;
+    let number = fs::read_to_string(known.join("dev")).ok()?;
+    let node = fs::symlink_metadata(node).ok()?;
+    // The file in /dev must be the device that the kernel describes.
+    let same = number.trim_end() == format!("{}:{}", major(node.rdev()), minor(node.rdev()));
+    let virtual_ = known.starts_with(sys.join("devices/virtual"));
+    (node.file_type().is_char_device() && same).then_some(virtual_)
 }
 
 /// The address to connect to, or a refusal.
 pub fn simulated_only(address: &str) -> Result<String, ConnectError> {
     if let Some(name) = address.strip_prefix(DEVICE) {
-        return is_virtual(name, &Path::new("/dev").join(name), Path::new("/sys"))
+        let (node, sys) = (Path::new("/dev").join(name), Path::new("/sys"));
+        let real = cfg!(feature = "real-tpm") && described(name, &node, sys).is_some();
+        return (real || is_virtual(name, &node, sys))
             .then(|| address.to_string())
             .ok_or(ConnectError::NotASimulator);
     }
@@ -74,6 +79,8 @@ mod tests {
         let null = Path::new("/dev/null");
         assert!(is_virtual("tpmrm0", null, &sys));
         assert!(!is_virtual("tpmrm1", null, &sys), "hardware");
+        assert_eq!(described("tpmrm1", null, &sys), Some(false));
+        assert_eq!(described("tpmrm2", null, &sys), None);
         assert!(!is_virtual("tpmrm2", null, &sys), "another device");
         for name in [
             "",

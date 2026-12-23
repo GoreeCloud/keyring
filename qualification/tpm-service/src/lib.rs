@@ -19,7 +19,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// A number for tests. A real one must be chosen so that nothing else uses it.
-const INDEX: u32 = 0x0180_4743;
+pub const INDEX: u32 = 0x0180_4743;
 
 /// A test program must not touch a real TPM, whoever runs it.
 pub const ONLY_SIMULATED: &str = "There is no simulated TPM at this place. This test program \
