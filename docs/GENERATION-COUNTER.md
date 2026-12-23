@@ -35,7 +35,7 @@ Still open: devices that open chambers but have no TPM, such as phones, and one 
 
 ## Proposals for the first real TPM
 
-These wait for the owner's decision. [One short trial](../qualification/real-tpm-trial/README.md) with made-up data is prepared for a real TPM. The service and its installer refuse one.
+These wait for the owner's decision. [One short trial](../qualification/real-tpm-trial/README.md) with made-up data went well on one real TPM. The service and its installer refuse one.
 
 | Question | Proposal | Reason |
 | --- | --- | --- |

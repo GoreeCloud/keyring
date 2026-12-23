@@ -47,8 +47,15 @@ It needs `tpm2-tools` and `util-linux`. What it says is also kept in `report.txt
 - Cut off 14 times during `begin`. Each time `cancel` left the TPM as it was.
 - The number belongs to somebody else, and somebody else's value changes in between.
 
+## Result on a real TPM
+
+Run once, on December 23, 2026, on a laptop with a TPM in its firmware, with its owner's approval:
+
+- The counter survived a real restart. Older files were refused, and every write was counted: 17.
+- A save took about 75 milliseconds, at most 81.
+- What others keep in that TPM was the same before, after the restart, and at the end. The counter was removed.
+
 ## Limits
 
-- A real TPM may behave differently. That is what the trial is for.
-- One TPM says nothing about other models.
+- One TPM says nothing about other models, and one restart nothing about years of use.
 - It does not try the service, the installer or a power cut on the real computer.

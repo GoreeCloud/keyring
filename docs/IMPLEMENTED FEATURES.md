@@ -2,8 +2,8 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.6 |
-| Last edited | 2026-12-23T06:58:27+00:00 |
+| Internal document revision | rev.7 |
+| Last edited | 2026-12-23T07:28:13+00:00 |
 | External document version | Not assigned |
 
 Nothing here protects real secrets. "Implemented" means that the code is on `main` and its tests pass on GitHub's Linux runners.
@@ -21,7 +21,7 @@ Nothing here protects real secrets. "Implemented" means that the code is on `mai
 | Counter service with a TPM | [`qualification/tpm-service`](../qualification/tpm-service/README.md) | Test only: simulated TPM. Survives sudden stops, lost messages and restored files. |
 | Installer for that service | [`qualification/tpm-service/install`](../qualification/tpm-service/install/README.md) | Test only: tried on throwaway machines. Refuses a real TPM. |
 | Recovery from a lost counter | [`RECOVERY.md`](../qualification/tpm-service/install/RECOVERY.md) | Tried in simulation: cleared TPM, old files, lost disk, new computer, reached limit |
-| One short trial on a real TPM | [`qualification/real-tpm-trial`](../qualification/real-tpm-trial/README.md) | Tested with a simulated TPM. Needs the owner's approval for each computer. |
+| One short trial on a real TPM | [`qualification/real-tpm-trial`](../qualification/real-tpm-trial/README.md) | Went well once on a real TPM, with made-up data, across a restart. Needs the owner's approval for each computer. |
 
 ## Platforms
 
