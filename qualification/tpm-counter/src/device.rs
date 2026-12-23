@@ -1,8 +1,7 @@
-//! Which TPMs may be used: only simulated ones on this machine. A real TPM needs
-//! a review and its owner's approval first, and a build with the feature
-//! `real-tpm`, which only the trial package asks for. Nothing here contacts a TPM.
+//! Which TPMs may be used: simulated ones on this machine, and one with hardware
+//! behind it if a person has named exactly that one.
 
-use crate::tpm::ConnectError;
+use crate::tpm::{built_in_key, ConnectError};
 use rustix::fs::{major, minor};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -12,13 +11,9 @@ const SIMULATOR: &str = "swtpm:host=127.0.0.1,port=";
 const DEVICE: &str = "device:/dev/";
 
 /// Whether the kernel says that no hardware is behind this device, as when swtpm
-/// makes one. `name` must be the resource manager's device, `tpmrm` and a
-/// number: without a resource manager, broken connections fill the TPM.
-fn is_virtual(name: &str, node: &Path, sys: &Path) -> bool {
-    described(name, node, sys) == Some(true)
-}
-
-/// The same, but `Some(false)` for a TPM with hardware behind it.
+/// makes one. `None` if it is not a TPM device that may be used at all. `name`
+/// must be the resource manager's device, `tpmrm` and a number: without a
+/// resource manager, broken connections fill the TPM.
 fn described(name: &str, node: &Path, sys: &Path) -> Option<bool> {
     let number = name.strip_prefix("tpmrm").unwrap_or_default();
     if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -34,14 +29,12 @@ fn described(name: &str, node: &Path, sys: &Path) -> Option<bool> {
     (node.file_type().is_char_device() && same).then_some(virtual_)
 }
 
-/// The address to connect to, or a refusal.
-pub fn simulated_only(address: &str) -> Result<String, ConnectError> {
+/// A checked address: which device it is, and whether hardware is behind it.
+fn known(address: &str) -> Option<(String, bool)> {
     if let Some(name) = address.strip_prefix(DEVICE) {
-        let (node, sys) = (Path::new("/dev").join(name), Path::new("/sys"));
-        let real = cfg!(feature = "real-tpm") && described(name, &node, sys).is_some();
-        return (real || is_virtual(name, &node, sys))
-            .then(|| address.to_string())
-            .ok_or(ConnectError::NotASimulator);
+        let node = Path::new("/dev").join(name);
+        let is_virtual = described(name, &node, Path::new("/sys"))?;
+        return Some((address.into(), is_virtual));
     }
     // The whole address must match, and only the checked port is passed on.
     address
@@ -49,14 +42,56 @@ pub fn simulated_only(address: &str) -> Result<String, ConnectError> {
         .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|port| port.parse::<u16>().ok())
         .filter(|port| *port != 0)
-        .map(|port| format!("{SIMULATOR}{port}"))
-        .ok_or(ConnectError::NotASimulator)
+        .map(|port| (format!("{SIMULATOR}{port}"), true))
+}
+
+/// A TPM that may be used. There is no other way to get one than these checks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Access(String);
+
+impl Access {
+    /// Only a simulated TPM. Contacts nothing.
+    pub fn simulated(address: &str) -> Result<Self, ConnectError> {
+        match known(address) {
+            Some((address, true)) => Ok(Self(address)),
+            _ => Err(ConnectError::NotASimulator),
+        }
+    }
+
+    /// The one TPM that has this name, with hardware behind it or not.
+    pub fn named(address: &str, name: &str) -> Result<Self, ConnectError> {
+        if name_of(address)? != name {
+            return Err(ConnectError::OtherTpm);
+        }
+        Ok(Self(address.into()))
+    }
+
+    pub(crate) fn address(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What to call this TPM. The name comes from a key that is built into it, so no
+/// other TPM has the same one, and it stays when the TPM is cleared. Asking
+/// writes nothing to the TPM.
+pub fn name_of(address: &str) -> Result<String, ConnectError> {
+    let (address, _) = known(address).ok_or(ConnectError::NotASimulator)?;
+    let key = built_in_key(&address).map_err(|_| ConnectError::Unavailable)?;
+    // Two bytes say which hash it is. The start of the hash is enough to tell
+    // TPMs apart, and short enough to compare by eye.
+    let start = key.get(2..10).ok_or(ConnectError::Unavailable)?;
+    let hex: String = start.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("tpm-{hex}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    fn is_virtual(name: &str, node: &Path, sys: &Path) -> bool {
+        described(name, node, sys) == Some(true)
+    }
 
     /// `/dev/null` plays the device. It exists everywhere, with the number 1:3.
     #[test]

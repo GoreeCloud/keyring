@@ -386,6 +386,64 @@ try:
     assert "had written 3 times" in setup("remove", "--forget-counter")
     assert traces() == clean, (traces()[0], traces()[2])
 
+    step("one named TPM, and no other")
+    name = setup("name", PROGRAM, device)
+    assert re.fullmatch(r"tpm-[0-9a-f]{16}", name), name
+    assert setup("name", PROGRAM, device) == name and traces() == clean
+    wrong = "tpm-" + "0" * 16
+    for words in ([], [""], [wrong], [name[:-1]], [name + "0"], ["$(id)"], [name + " x"]):
+        setup("install", "--real-tpm", *words, PROGRAM, device, "gct-anna", ok=False)
+        assert traces() == clean, words
+    said = setup("install", "--real-tpm", wrong, PROGRAM, device, "gct-anna", ok=False)
+    assert "not the TPM that was named" in said, said
+    setup("install", "--real-tpm", name, PROGRAM, device, "gct-anna")
+    service_number = pwd.getpwnam("gc-counter").pw_uid
+    assert f'GC_NAMED="--real-tpm {name}"' in CONF.read_text()
+    running = pathlib.Path(f"/proc/{show('MainPID')}/cmdline").read_bytes().split(b"\0")
+    assert running[1:3] == [b"--real-tpm", name.encode()], running
+    assert ask("gct-anna", "register", 1, 1) == "Done"
+    setup("update", newer)
+    assert generation() == 1 and name in CONF.read_text()
+    settings = CONF.read_text()
+    CONF.write_text(settings.replace(name, wrong))
+    systemctl("restart", "gc-counter", ok=False)
+    assert "not the TPM that was named" in run("journalctl", "-u", "gc-counter", "-n", "30", "-o", "cat")
+    setup("update", newer, ok=False)
+    setup("remove", "--forget-counter", ok=False)
+    assert (STATE / "counter/secret").exists()
+    CONF.write_text(settings)
+    systemctl("reset-failed", "gc-counter", ok=None)
+    systemctl("start", "gc-counter")
+    assert ask("gct-anna", "advance", 1, 1, 1, 2) == "Done"
+    # The main board is replaced, and with it the TPM. As README.md says.
+    systemctl("stop", "gc-counter")
+    cut_power()
+    first_chip = scratch / "first-chip"
+    chip_folder.rename(first_chip)
+    chip_folder.mkdir()
+    assert f"/dev/tpmrm{power_on()}" == device
+    new_name = setup("name", PROGRAM, device)
+    assert new_name != name
+    systemctl("start", "gc-counter", ok=False)
+    systemctl("stop", "gc-counter")
+    setup("remove", "--forget-counter", ok=False)
+    setup("remove")
+    shutil.rmtree(STATE)
+    setup("install", "--real-tpm", new_name, PROGRAM, device, "gct-anna")
+    service_number = pwd.getpwnam("gc-counter").pw_uid
+    assert ask("gct-anna", "read", 1) == "Unknown", "a new counter knows no store"
+    assert ask("gct-anna", "register", 1, 1) == "Done"
+    setup("remove", "--forget-counter")
+    # The first TPM comes back. It still holds a counter, but the files are gone.
+    cut_power()
+    shutil.rmtree(chip_folder)
+    first_chip.rename(chip_folder)
+    assert f"/dev/tpmrm{power_on()}" == device
+    assert setup("name", PROGRAM, device) == name and traces()[2] != clean[2]
+    setup("discard-lost-counter", "--real-tpm", wrong, PROGRAM, device, ok=False)
+    setup("discard-lost-counter", "--real-tpm", name, PROGRAM, device)
+    assert traces() == clean, (traces()[0], traces()[2])
+
     step("an installation that fails or is interrupted leaves nothing")
     half, copy = scratch / "half", scratch / "program"
     shutil.copy(PROGRAM, copy)

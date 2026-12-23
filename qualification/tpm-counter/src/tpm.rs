@@ -4,13 +4,14 @@
 //! secret is not sent and a forged answer is refused. Creating and removing the
 //! index needs the TPM owner's authority, which this module does not protect.
 
-use crate::device::simulated_only;
+use crate::device::Access;
 use crate::{Cell, CellError, Digest};
 use std::str::FromStr;
+use tss_esapi::abstraction::ek::create_ek_object;
 use tss_esapi::attributes::{NvIndexAttributesBuilder, SessionAttributesBuilder};
 use tss_esapi::constants::SessionType;
 use tss_esapi::handles::{NvIndexHandle, NvIndexTpmHandle, TpmHandle};
-use tss_esapi::interface_types::algorithm::HashingAlgorithm;
+use tss_esapi::interface_types::algorithm::{AsymmetricAlgorithm, HashingAlgorithm};
 use tss_esapi::interface_types::resource_handles::{NvAuth, Provision};
 use tss_esapi::interface_types::session_handles::AuthSession;
 use tss_esapi::structures::{Auth, MaxNvBuffer, NvPublic, NvPublicBuilder, SymmetricDefinition};
@@ -20,8 +21,10 @@ const SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectError {
-    /// This code has only been tested with simulated TPMs on this machine.
+    /// A TPM with hardware behind it, which nobody has named, or no TPM at all.
     NotASimulator,
+    /// Not the TPM that was named.
+    OtherTpm,
     Unavailable,
 }
 
@@ -35,13 +38,27 @@ fn unavailable<E>(_: E) -> CellError {
     CellError::Unavailable
 }
 
+/// The digest that names the TPM's endorsement key. The TPM makes the same key
+/// again each time, from a seed that never leaves it, and keeps it only until it
+/// is flushed.
+pub(crate) fn built_in_key(address: &str) -> tss_esapi::Result<Vec<u8>> {
+    let mut context = Context::new(TctiNameConf::from_str(address)?)?;
+    let key = create_ek_object(&mut context, AsymmetricAlgorithm::Ecc, None)?;
+    let name = context.read_public(key).map(|(_, name, _)| name);
+    context.flush_context(key.into())?;
+    Ok(name?.value().to_vec())
+}
+
 impl TpmCell {
-    /// Only a simulated TPM is accepted. A real TPM needs a review first.
+    /// Only a simulated TPM is accepted.
     pub fn simulated(address: &str, index: u32, secret: &[u8; 32]) -> Result<Self, ConnectError> {
-        let address = simulated_only(address)?;
+        Self::open(&Access::simulated(address)?, index, secret)
+    }
+
+    pub fn open(tpm: &Access, index: u32, secret: &[u8; 32]) -> Result<Self, ConnectError> {
         let connect = || -> tss_esapi::Result<Self> {
             Ok(Self {
-                context: Context::new(TctiNameConf::from_str(&address)?)?,
+                context: Context::new(TctiNameConf::from_str(tpm.address())?)?,
                 index: NvIndexTpmHandle::new(index)?,
                 auth: Auth::try_from(secret.to_vec())?,
             })

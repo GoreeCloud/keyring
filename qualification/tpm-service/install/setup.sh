@@ -1,6 +1,7 @@
 #!/bin/sh
-# Install, update or remove the counter service. TEST ONLY: the program accepts a
-# simulated TPM and no other, and this script changes nothing without one.
+# Install, update or remove the counter service. TEST ONLY, for made-up data.
+# It uses a simulated TPM, or the one real TPM that its owner has named. Without
+# one of these it changes nothing.
 set -eu
 umask 022
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -22,12 +23,13 @@ fail() {
 
 usage() {
     fail "Usage, as root:
-  setup.sh install <program> <TPM device> <user>...
+  setup.sh name <program> <TPM device>   says what the TPM is called
+  setup.sh install [--real-tpm <name>] <program> <TPM device> <user>...
   setup.sh update <program>
   setup.sh remove                    keeps the counter for a later installation
   setup.sh remove --forget-counter   deletes it for good. What relies on it can
                                      then only be opened after a recovery
-  setup.sh discard-lost-counter <program> <TPM device>
+  setup.sh discard-lost-counter [--real-tpm <name>] <program> <TPM device>
                                      clears the TPM of a counter whose files are
                                      gone for good. Read RECOVERY.md first"
 }
@@ -36,7 +38,11 @@ usage() {
 as_service() {
     (cd / && setpriv --reuid=$NAME --regid=$NAME --groups="$group" --no-new-privs \
         --inh-caps=-all --bounding-set=-all --reset-env \
-        env TSS2_LOG=all+none "$PROGRAM" "$@")
+        env TSS2_LOG=all+none "$PROGRAM" ${name:+--real-tpm "$name"} "$@")
+}
+
+check_tpm() { # <program> <TPM device>
+    "$1" ${name:+--real-tpm "$name"} check "$2"
 }
 
 put() { # <mode> <from> <to>: all or nothing, also when the power fails
@@ -111,7 +117,7 @@ install_service() {
         number=$(id -u -- "$user") || exit 1
         numbers="$numbers${numbers:+ }$number"
     done
-    "$program" check "$tpm"
+    check_tpm "$program" "$tpm"
     find_group
 
     new_counter=yes
@@ -136,6 +142,8 @@ GC_WARN=$WARN
 GC_STOP=$STOP
 # Set by setup.sh, also in the service file. Do not change it here alone.
 GC_TPM=$tpm
+# Empty for a simulated TPM. A real one is only used while it has this name.
+GC_NAMED="${name:+--real-tpm $name}"
 END
     put 0644 "$made" "$CONF"
     rm -f "$made"
@@ -149,12 +157,13 @@ END
 read_settings() {
     [ -e "$CONF" ] || fail "It is not installed completely. Use remove, and then install."
     tpm=$(sed -n 's/^GC_TPM=//p' "$CONF")
+    name=$(sed -n 's/^GC_NAMED="--real-tpm \(.*\)"$/\1/p' "$CONF")
 }
 
 update_service() {
     [ $# -eq 1 ] || usage
     read_settings
-    "$1" check "$tpm"
+    check_tpm "$1" "$tpm"
     find_group
     # Left by an update that was interrupted: still the last one that worked.
     [ -e "$PROGRAM.previous" ] || put 0755 "$PROGRAM" "$PROGRAM.previous"
@@ -215,8 +224,8 @@ discard_lost_counter() {
     if [ -e "$STATE/counter" ] || [ -e "$UNIT" ]; then
         fail "There is a counter on this machine. Use remove --forget-counter."
     fi
-    "$1" check "$2"
-    "$1" discard-lost "$2"
+    check_tpm "$1" "$2"
+    "$1" ${name:+--real-tpm "$name"} discard-lost "$2"
     echo "The TPM is free for a new counter."
 }
 
@@ -226,7 +235,22 @@ exec 9< /etc/systemd/system
 flock -n 9 || fail "Another setup is running."
 task=${1:-}
 [ $# -eq 0 ] || shift
+name=
+case $task:${1:-} in
+    install:--real-tpm | discard-lost-counter:--real-tpm)
+        name=${2:-}
+        # Nothing else may end up in the settings or on a command line.
+        case $name in
+            *[!0-9a-z-]* | "") fail "First ask for the TPM's name: setup.sh name <program> <TPM device>" ;;
+        esac
+        shift 2
+        ;;
+esac
 case $task in
+    name)
+        [ $# -eq 2 ] || usage
+        "$1" name "$2"
+        ;;
     install) install_service "$@" ;;
     update) update_service "$@" ;;
     remove) remove_service "$@" ;;

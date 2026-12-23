@@ -1,6 +1,6 @@
 # Counter service with a TPM
 
-The [counter service](../counter-service/README.md) with the [TPM counter](../tpm-counter/README.md) behind it. **Test only:** it accepts a simulated TPM on the same machine and nothing else. An [installer](install/README.md) is tested on throwaway machines. The service is not installed on any real computer, and Vault does not use it.
+The [counter service](../counter-service/README.md) with the [TPM counter](../tpm-counter/README.md) behind it. **Test only, for made-up data:** it uses a simulated TPM on the same machine. A real one is refused, except the one that its owner has [named](../tpm-counter/README.md#the-name-of-a-tpm). The service checks the name each time it starts. An [installer](install/README.md) is tested on throwaway machines. The service is not installed on any real computer, and Vault does not use it.
 
 ## What it adds
 
@@ -38,7 +38,7 @@ A connection that breaks in the middle of a command can leave a session in the T
 
 ## Limits
 
-- No real TPM has been used. Simulated power cuts say nothing certain about real hardware.
+- The service has not used a real TPM. The [counter alone](../tpm-counter/README.md#once-on-a-real-tpm) did once. Simulated power cuts say nothing certain about real hardware.
 - The secret is a file that only the service's user and root can read. It is not cleared from memory after use.
 - The limit on changes is kept in memory, so restarting the service starts it again. The TPM's own write limit is not affected.
 - The simulator is reached over a local network port that every user can open. A real TPM device would belong to the service only.
