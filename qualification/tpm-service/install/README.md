@@ -11,6 +11,7 @@ As root, with the built program:
 ./setup.sh update <program>
 ./setup.sh remove
 ./setup.sh remove --forget-counter
+./setup.sh discard-lost-counter <program> <TPM device>
 ```
 
 | Step | What happens |
@@ -19,8 +20,11 @@ As root, with the built program:
 | Update | Replaces the program and the service file. If the new version does not start, the old one comes back. Settings and counter stay. |
 | Remove | Takes the service away. **The counter stays**, with the user that owns it, and a later installation goes on with it. |
 | Remove, forget the counter | Also clears the counter from the TPM, for good. Whatever relies on it can then only be opened after a deliberate recovery. It does nothing while the TPM does not answer. |
+| Discard a lost counter | Clears a counter from the TPM although its files and its secret are gone. Only for a disk that was lost. It refuses while there is a counter on this machine. |
 
 If an installation is cut off without a chance to clean up, run `remove` and install again.
+
+**If the counter is lost,** [RECOVERY.md](RECOVERY.md) says what to do.
 
 ## Where things are
 
@@ -48,6 +52,7 @@ The service has no special rights, no network, and access to one device: the TPM
 - The service is killed 40 times around a save, with the TPM running on. Most stops come before the answer. Every confirmed save survives, and nothing is left behind in the TPM.
 - The TPM loses power together with the service, six times.
 - Update, a bad update, removal, installing again with the kept counter, restored old files, and a TPM that is away or refuses.
+- Recovery from a cleared TPM, from counter files that are too old, from a lost disk, and from a reached write limit.
 - After removing everything, the files, accounts and TPM contents are as they were before. The same holds after installations that failed or were cut off at 28 different moments.
 
 ## Limits
@@ -56,7 +61,8 @@ The service has no special rights, no network, and access to one device: the TPM
 - The test does not restart the machine. It checks that the service is set to start with it.
 - Tried on Ubuntu 24.04 only. Other systems need systemd and the TPM device in a group of its own, which the package `tpm-udev` arranges.
 - Restarting the service resets its limit on fast changes. Only root can restart it.
-- Clearing a TPM in the firmware settings also deletes the counter. The service then refuses to start.
+- Clearing a TPM in the firmware settings also deletes the counter. The service then refuses to start, and a person has to [recover](RECOVERY.md).
+- `discard-lost-counter` recognizes a counter by its number and its exact form. That does not prove who made it.
 
 ## Test
 

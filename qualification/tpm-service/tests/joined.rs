@@ -42,14 +42,16 @@ fn save(next: u64) -> Request {
 }
 
 /// Two neighbouring ports, because the TPM library also uses the next one up.
+/// They are below those that Linux gives to outgoing connections. Otherwise one
+/// of these could take the port while the simulator has no power.
 fn ports() -> (TcpListener, TcpListener) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     loop {
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = first.local_addr().unwrap().port();
-        if let Some(Ok(second)) = port
-            .checked_add(1)
-            .map(|port| TcpListener::bind(("127.0.0.1", port)))
-        {
+        let own = std::process::id().wrapping_mul(64); // apart from a neighbour's
+        let step = own.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + (step % 6_000) as u16 * 2;
+        let bind = |port| TcpListener::bind(("127.0.0.1", port));
+        if let (Ok(first), Ok(second)) = (bind(port), bind(port + 1)) {
             return (first, second);
         }
     }
@@ -113,6 +115,8 @@ impl Sim {
             .unwrap();
         self.tpm = Some(child);
         for _ in 0..200 {
+            let running = self.tpm.as_mut().unwrap().try_wait().unwrap().is_none();
+            assert!(running, "the simulator stopped at once");
             if TcpStream::connect(("127.0.0.1", self.port + 1)).is_ok() {
                 return;
             }
@@ -707,15 +711,54 @@ fn a_forgotten_counter_leaves_nothing_behind() {
     assert!(TpmCounter::forget(&sim.home(), &tpm).is_err());
     assert!(counter.exists());
     sim.power_on();
-    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(()));
+    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(Some(2)));
     assert!(!counter.exists());
     // Stopped halfway: the TPM has forgotten, the files are still there.
     copy(&kept, &counter);
     assert!(sim.refusal().contains("does not hold this counter"));
-    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(()));
+    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(None));
     assert!(sim.set_up(), "a new counter can be made");
     let client = sim.start();
     assert_eq!(client.ask(Request::Read(STORE)), Ok(Answer::Unknown));
+}
+
+/// The disk is lost and the TPM is not. Nobody has the secret any more.
+#[test]
+fn a_counter_whose_files_are_lost_can_be_replaced_deliberately() {
+    let mut sim = Sim::new();
+    let counter = sim.home().join("counter");
+    let tpm = address(sim.port);
+    assert!(sim.set_up());
+    let client = sim.start();
+    client.ask(Request::Register(STORE, mark(1))).unwrap();
+    stop(&mut sim.service);
+    // Only the secret is lost: the rest must stay, somebody may find a copy.
+    let (secret, kept) = (counter.join("secret"), sim.dir.join("kept"));
+    fs::rename(&secret, &kept).unwrap();
+    let set_up = || {
+        let mut command = sim.program("set-up", [2_500, 3_125], &[]);
+        command.env("TSS2_LOG", "all+none"); // only what the program says
+        String::from_utf8(command.output().unwrap().stderr).unwrap()
+    };
+    assert!(set_up().contains("its files are not here"));
+    assert!(!secret.exists());
+    fs::rename(&kept, &secret).unwrap();
+    assert_eq!(set_up(), "", "nothing was lost");
+
+    fs::remove_dir_all(&counter).unwrap();
+    assert!(set_up().contains("its files are not here"));
+    assert!(!counter.exists(), "no useless secret is left");
+    sim.cut_power();
+    assert!(TpmCounter::discard_lost(&tpm).is_err());
+    sim.power_on();
+    assert_eq!(TpmCounter::discard_lost(&tpm), Ok(()));
+    assert!(TpmCounter::discard_lost(&tpm).is_err(), "there is none now");
+    assert!(sim.set_up());
+    let client = sim.start();
+    // It knows nothing of the old one, so nobody is told that an old save is current.
+    assert_eq!(client.ask(Request::Read(STORE)), Ok(Answer::Unknown));
+    let register = Request::Register(StoreLabel([8; 16]), mark(1));
+    assert_eq!(client.ask(register), Ok(Answer::Done));
 }
 
 #[test]

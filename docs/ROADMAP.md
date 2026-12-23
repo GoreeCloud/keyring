@@ -2,8 +2,8 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.5 |
-| Last edited | 2026-12-23T04:30:15+00:00 |
+| Internal document revision | rev.6 |
+| Last edited | 2026-12-23T04:57:15+00:00 |
 | External document version | Not assigned |
 
 No dates are promised. A stage is done only when its gate is met with evidence.
@@ -23,5 +23,5 @@ No dates are promised. A stage is done only when its gate is met with evidence.
 
 1. Decide how phones and other personal devices without a TPM keep a counter, and how several devices share one chamber.
 2. Decide who holds the TPM's secret, and how a lost TPM is recovered.
-3. Prepare the counter service for one real TPM: recovery, write limit and owner authority. Then ask the owner.
+3. Ask the owner about one real TPM, and about the proposals in the [counter's document](GENERATION-COUNTER.md#proposals-for-the-first-real-tpm).
 4. Show the counter's write warning to a person.

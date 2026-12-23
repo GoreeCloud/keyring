@@ -18,6 +18,22 @@ const STORE: StoreLabel = StoreLabel([7; 16]);
 /// Out of the way: the limit has its own tests.
 const LIMIT: WriteLimit = WriteLimit::new(1_000_000, 2_000_000).unwrap();
 
+/// Two neighbouring ports, because the TPM library also uses the next one up.
+/// They are below those that Linux gives to outgoing connections. Otherwise one
+/// of these could take the port while the simulator has no power.
+fn ports() -> (TcpListener, TcpListener) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let own = std::process::id().wrapping_mul(64); // apart from a neighbour's
+        let step = own.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + (step % 6_000) as u16 * 2;
+        let bind = |port| TcpListener::bind(("127.0.0.1", port));
+        if let (Ok(first), Ok(second)) = (bind(port), bind(port + 1)) {
+            return (first, second);
+        }
+    }
+}
+
 /// One simulated TPM with its own state and counter directory.
 struct Sim {
     dir: PathBuf,
@@ -36,14 +52,7 @@ impl Sim {
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(dir.join("tpm")).unwrap();
         std::fs::create_dir(dir.join("counter")).unwrap();
-        // The library also uses the next port up.
-        let port = loop {
-            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = probe.local_addr().unwrap().port();
-            if port < 65000 && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
-                break port;
-            }
-        };
+        let port = ports().0.local_addr().unwrap().port();
         let mut sim = Self {
             dir,
             port,
@@ -68,6 +77,8 @@ impl Sim {
             .unwrap();
         self.child = Some(child);
         for _ in 0..200 {
+            let running = self.child.as_mut().unwrap().try_wait().unwrap().is_none();
+            assert!(running, "the simulator stopped at once");
             if TcpStream::connect(("127.0.0.1", self.port + 1)).is_ok() {
                 return;
             }
@@ -338,6 +349,41 @@ fn a_counter_is_only_removed_with_its_own_secret() {
     sim.cell().create().unwrap();
     assert_eq!(sim.cell().remove(), Ok(()));
     assert_eq!(sim.cell().create(), Ok(()));
+}
+
+/// Its secret is lost, for example with the disk. The TPM owner can still remove
+/// it, but nothing that merely has the same number.
+#[test]
+fn a_counter_without_its_secret_can_be_discarded_deliberately() {
+    let sim = Sim::new();
+    let stranger = || TpmCell::simulated(&sim.address(), INDEX, &[0; 32]).unwrap();
+    assert_eq!(stranger().present(), Ok(false));
+    assert_eq!(stranger().discard(), Err(CellError::Missing));
+    drop(sim.set_up());
+    assert_eq!(stranger().present(), Ok(true));
+    assert_eq!(stranger().discard(), Ok(()));
+    assert_eq!(stranger().present(), Ok(false));
+    // Made, but not written yet.
+    sim.cell().create().unwrap();
+    assert_eq!(stranger().discard(), Ok(()));
+
+    let number = format!("{INDEX:#x}");
+    let ours = "authread|authwrite|no_da";
+    for (size, attributes) in [
+        ("32", "authread|authwrite"),
+        ("32", "authread|authwrite|no_da|ownerread"),
+        ("8", ours),
+    ] {
+        let define = ["-C", "o", "-s", size, "-a", attributes, "-p", "x", &number];
+        assert!(sim.tool("tpm2_nvdefine", &define));
+        let refused = stranger().discard();
+        assert_eq!(refused, Err(CellError::Unavailable), "{size} {attributes}");
+        assert!(sim.tool("tpm2_nvundefine", &["-C", "o", &number]));
+    }
+    // The same command makes one that is accepted, so the refusals mean something.
+    let define = ["-C", "o", "-s", "32", "-a", ours, "-p", "x", &number];
+    assert!(sim.tool("tpm2_nvdefine", &define));
+    assert_eq!(stranger().discard(), Ok(()));
 }
 
 /// The measurement that matters for wear: TPM writes for each kind of request.

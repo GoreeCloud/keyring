@@ -25,6 +25,10 @@ const INDEX: u32 = 0x0180_4743;
 pub const ONLY_SIMULATED: &str = "There is no simulated TPM at this place. This test program \
      accepts no other.";
 
+/// The disk was lost or replaced, but not the TPM.
+pub const LOST: &str = "The TPM still holds a counter, but its files are not here. Nothing was \
+     changed. If the files are gone for good, RECOVERY.md says what to do.";
+
 pub struct TpmCounter {
     folder: PathBuf,
     tpm: String,
@@ -91,10 +95,10 @@ impl TpmCounter {
             _ => check(&folder)?,
         }
         let path = folder.join("secret");
-        if !path
+        let fresh = !path
             .try_exists()
-            .map_err(failed("The counter's folder cannot be read"))?
-        {
+            .map_err(failed("The counter's folder cannot be read"))?;
+        if fresh {
             let mut secret = [0; 32];
             let next = folder.join("secret.next");
             let mut write = || {
@@ -113,6 +117,12 @@ impl TpmCounter {
             };
             write().map_err(failed("The counter's secret cannot be made"))?;
         }
+        if fresh && cell(&folder, tpm)?.present() == Ok(true) {
+            // A new secret cannot fit. Leave whatever else is in the folder.
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_dir(&folder);
+            return Err(LOST.into());
+        }
         if Ledger::open(&folder, cell(&folder, tpm)?, limit).is_ok() {
             return Ok(());
         }
@@ -127,17 +137,38 @@ impl TpmCounter {
 
     /// Delete the counter for good, in the TPM first and then its files. What
     /// relied on it can then only be opened after a deliberate recovery. If it
-    /// is interrupted it can simply be repeated.
-    pub fn forget(home: &Path, tpm: &str) -> Result<(), String> {
+    /// is interrupted it can simply be repeated. Says how often it had written to
+    /// the TPM, if that is known.
+    pub fn forget(home: &Path, tpm: &str) -> Result<Option<u64>, String> {
         let folder = home.join("counter");
         check(&folder)?;
+        let limit = WriteLimit::profile_minimum();
+        let ledger = Ledger::open(&folder, cell(&folder, tpm)?, limit);
+        let writes = ledger.ok().map(|ledger| ledger.wear().writes);
         match cell(&folder, tpm)?.remove() {
             Ok(()) | Err(CellError::Missing) => {}
             Err(CellError::Unavailable) => {
                 return Err("The TPM did not remove the counter. Nothing was changed.".into());
             }
         }
-        fs::remove_dir_all(&folder).map_err(failed("The counter's files cannot be removed"))
+        fs::remove_dir_all(&folder).map_err(failed("The counter's files cannot be removed"))?;
+        Ok(writes)
+    }
+
+    /// Clear a counter from the TPM although its files and its secret are gone.
+    pub fn discard_lost(tpm: &str) -> Result<(), String> {
+        let cell = TpmCell::simulated(tpm, INDEX, &[0; 32]);
+        match cell.map(|mut cell| cell.discard()) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(CellError::Missing)) => Err("The TPM holds no counter.".into()),
+            Ok(Err(CellError::Unavailable)) => Err(
+                "This is not a counter of this service, or the TPM does not answer. \
+                     Nothing was changed."
+                    .into(),
+            ),
+            Err(ConnectError::NotASimulator) => Err(ONLY_SIMULATED.into()),
+            Err(ConnectError::Unavailable) => Err("The TPM does not answer.".into()),
+        }
     }
 
     pub fn open(home: &Path, tpm: &str, limit: WriteLimit) -> Result<Self, String> {

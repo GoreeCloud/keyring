@@ -25,13 +25,24 @@ Every other call is refused and changes nothing. A counter that wears out also r
 
 ## Service
 
-[A small local service](../qualification/counter-service/README.md) answers several users of one machine and keeps their stores apart. The kernel tells it which user is asking. It cannot tell apart two programs of the same user. [Joined with the simulated TPM](../qualification/tpm-service/README.md), it keeps every confirmed change when it is killed or the TPM loses power. [An installer](../qualification/tpm-service/install/README.md) is tested on throwaway machines. All of this is for tests only.
+[A small local service](../qualification/counter-service/README.md) answers several users of one machine and keeps their stores apart. The kernel tells it which user is asking. It cannot tell apart two programs of the same user. [Joined with the simulated TPM](../qualification/tpm-service/README.md), it keeps every confirmed change when it is killed or the TPM loses power. [An installer](../qualification/tpm-service/install/README.md) is tested on throwaway machines. [Recovery from a lost counter](../qualification/tpm-service/install/RECOVERY.md) has been tried there as well. All of this is for tests only.
 
 ## Machines without a TPM
 
 A hosted server never opens a chamber. It only stores the sealed files, and needs no counter. Its operator can copy the server or set it back to an earlier state, so nothing kept there could serve as a trusted counter. A device that opens chambers uses its own counter, which also notices when the server hands back an older file.
 
 Still open: devices that open chambers but have no TPM, such as phones, and one chamber shared by several devices, because each counter only knows the saves made through it.
+
+## Proposals for the first real TPM
+
+These wait for the owner's decision. Nothing has touched a real TPM.
+
+| Question | Proposal | Reason |
+| --- | --- | --- |
+| Who holds the TPM owner's authority? | Leave it as it is, which on Linux usually means that root can use it | Only root and the TPM's group can reach the device, and root can already read the counter's secret. A password there would add little, and other software that uses the TPM would need it too. |
+| Which write limit? | Warn at 2,500 writes and stop at 3,125, unless the maker gives a figure | It is the least that the industry profile requires. A person can raise it later. |
+| What about writes made before? | Unknown, so count only our own | A TPM does not report its wear. |
+| What if the counter is lost? | Restore each chamber from a copy, by a person's decision | It has been tried in simulation. |
 
 ## Before a real counter
 
