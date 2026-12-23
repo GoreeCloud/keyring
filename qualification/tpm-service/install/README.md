@@ -35,6 +35,7 @@ Only with the approval of the computer's owner. First ask what the TPM is called
 ./setup.sh install --real-tpm <name> <program> <TPM device> <user>...
 ```
 
+- No ordinary account may be in the group that can use the TPM, usually `tss`. Every program of such an account could delete the counter, and other things in the TPM too. `setup.sh` refuses to install then. It does not notice an account that is added later.
 - The name belongs to one TPM. With another one, the service does not start, and `update` and `remove --forget-counter` stop before they change anything.
 - `discard-lost-counter` takes `--real-tpm <name>` too. The other commands know the name from the settings.
 - If the main board was replaced, the TPM has a new name. Use `remove`, delete `/var/lib/gc-counter`, and install again with the new name. Then [recover](RECOVERY.md) as for a new computer.
@@ -59,7 +60,7 @@ The service has no special rights, no network, and access to one device: the TPM
 
 `test_install.py` runs on a virtual machine that GitHub deletes afterwards. swtpm plays the TPM behind the kernel's own TPM driver and resource manager.
 
-- Wrong input, a device that is not a TPM, and access around the resource manager are refused, and nothing changes.
+- Wrong input, an account in the TPM's group, a device that is not a TPM, and access around the resource manager are refused, and nothing changes.
 - Other users cannot read, replace or delete anything of the service.
 - The sandbox is checked on the running service, not only in the file.
 - The service is killed 40 times around a save, with the TPM running on. Most stops come before the answer. Every confirmed save survives, and nothing is left behind in the TPM.

@@ -119,6 +119,10 @@ install_service() {
     done
     check_tpm "$program" "$tpm"
     find_group
+    # Whoever may use the TPM can delete the counter from it, or anything else.
+    members=$(getent group "$group" | cut -d: -f4)
+    [ -z "$members" ] || fail "These accounts can use the TPM, and so could delete the counter: $members.
+Take each of them out of the group first: gpasswd -d <account> $group"
 
     new_counter=yes
     [ ! -e "$STATE/counter" ] || new_counter=no

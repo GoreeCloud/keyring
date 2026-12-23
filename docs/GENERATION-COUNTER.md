@@ -39,7 +39,7 @@ The owner accepted these on December 23, 2026. They do not approve putting the s
 
 | Question | Decision | Reason |
 | --- | --- | --- |
-| Who holds the TPM owner's authority? | Leave it as it is, which on Linux usually means that root can use it | Only root and the TPM's group can reach the device, and root can already read the counter's secret. A password there would add little, and other software that uses the TPM would need it too. |
+| Who holds the TPM owner's authority? | Leave it as it is, which on Linux usually means that root can use it | Only root and the TPM's group can reach the device, and root can already read the counter's secret. A password there would add little, and other software that uses the TPM would need it too. This holds only while no ordinary account is in that group, so the installer refuses otherwise. |
 | Which write limit? | Warn at 2,500 writes and stop at 3,125, unless the maker gives a figure | It is the least that the industry profile requires. A person can raise it later. |
 | What about writes made before? | Unknown, so count only our own | A TPM does not report its wear. |
 | What if the counter is lost? | Restore each chamber from a copy, by a person's decision | It has been tried in simulation. |

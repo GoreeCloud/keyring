@@ -163,6 +163,12 @@ try:
         setup(*words, ok=False)
         assert traces() == clean, words
     assert "Usage" in run(SETUP, "remove", ok=False, user="gct-anna", group="gct-anna")
+    group = pathlib.Path(device).group()
+    run("gpasswd", "-a", "gct-other", group)
+    said = setup("install", PROGRAM, device, "gct-anna", ok=False)
+    assert "could delete the counter: gct-other" in said, said
+    run("gpasswd", "-d", "gct-other", group)
+    assert traces() == clean
 
     step("install")
     said = setup("install", PROGRAM, device, "gct-anna", "gct-ben")
