@@ -52,7 +52,11 @@ pub struct Access(String);
 impl Access {
     /// Only a simulated TPM. Contacts nothing.
     pub fn simulated(address: &str) -> Result<Self, ConnectError> {
-        match known(address) {
+        Self::without_name(known(address))
+    }
+
+    fn without_name(found: Option<(String, bool)>) -> Result<Self, ConnectError> {
+        match found {
             Some((address, true)) => Ok(Self(address)),
             _ => Err(ConnectError::NotASimulator),
         }
@@ -91,6 +95,15 @@ mod tests {
 
     fn is_virtual(name: &str, node: &Path, sys: &Path) -> bool {
         described(name, node, sys) == Some(true)
+    }
+
+    #[test]
+    fn hardware_needs_a_name() {
+        let refused = Err(ConnectError::NotASimulator);
+        let found = |is_virtual| Some(("device:/dev/tpmrm0".to_string(), is_virtual));
+        assert_eq!(Access::without_name(found(false)), refused);
+        assert_eq!(Access::without_name(None), refused);
+        assert!(Access::without_name(found(true)).is_ok());
     }
 
     /// `/dev/null` plays the device. It exists everywhere, with the number 1:3.

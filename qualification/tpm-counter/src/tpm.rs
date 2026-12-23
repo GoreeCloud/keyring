@@ -39,14 +39,13 @@ fn unavailable<E>(_: E) -> CellError {
 }
 
 /// The digest that names the TPM's endorsement key. The TPM makes the same key
-/// again each time, from a seed that never leaves it, and keeps it only until it
-/// is flushed.
+/// again each time, from a seed that never leaves it, and forgets it when
+/// the connection ends.
 pub(crate) fn built_in_key(address: &str) -> tss_esapi::Result<Vec<u8>> {
     let mut context = Context::new(TctiNameConf::from_str(address)?)?;
     let key = create_ek_object(&mut context, AsymmetricAlgorithm::Ecc, None)?;
-    let name = context.read_public(key).map(|(_, name, _)| name);
-    context.flush_context(key.into())?;
-    Ok(name?.value().to_vec())
+    let (_, name, _) = context.read_public(key)?;
+    Ok(name.value().to_vec())
 }
 
 impl TpmCell {
