@@ -57,6 +57,17 @@ fn ports() -> (TcpListener, TcpListener) {
     }
 }
 
+/// Whether somebody listens there. Asking the kernel disturbs nobody, unlike a
+/// connection.
+fn listening(port: u16) -> bool {
+    let place = format!(":{port:04X}");
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    table.lines().any(|line| {
+        let mut words = line.split_whitespace().skip(1);
+        words.next().is_some_and(|own| own.ends_with(&place)) && words.nth(1) == Some("0A")
+    })
+}
+
 fn address(port: u16) -> String {
     format!("swtpm:host=127.0.0.1,port={port}")
 }
@@ -125,7 +136,8 @@ impl Sim {
                     said = String::from_utf8_lossy(&done.stderr).into_owned();
                     break;
                 }
-                if TcpStream::connect(("127.0.0.1", self.port + 1)).is_ok() {
+                // It opens them one after the other.
+                if listening(self.port) && listening(self.port + 1) {
                     return;
                 }
                 thread::sleep(Duration::from_millis(10));

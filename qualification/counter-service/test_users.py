@@ -10,7 +10,6 @@ The user numbers do not have to exist on the machine.
 import os
 import pathlib
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -42,9 +41,10 @@ def power_on():
                    "--tpmstate", f"dir={chip_folder}", "--server", f"type=tcp,port={PORT},disconnect",
                    "--ctrl", f"type=tcp,port={PORT + 1}", run="swtpm")
     for _ in range(200):
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", PORT + 1)) == 0:
-                return chip
+        # Its two ports open one after the other. The kernel knows which ones do.
+        listening = [line.split()[1] for line in open("/proc/net/tcp") if " 0A " in line]
+        if all(any(own.endswith(f":{port:04X}") for own in listening) for port in (PORT, PORT + 1)):
+            return chip
         time.sleep(0.01)
     raise AssertionError("the simulator did not start")
 
