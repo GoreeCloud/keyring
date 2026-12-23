@@ -131,7 +131,12 @@ def digest(path):
 
 
 def crash_and_start(more=lambda: None):
+    pid = show("MainPID")
     systemctl("kill", "--signal=KILL", "gc-counter")
+    # While it is still ending, it holds the old device, and a new one would get
+    # another number.
+    while pathlib.Path(f"/proc/{pid}/fd").exists():
+        time.sleep(0.001)
     more()
     # It may be waiting to start again by itself. That has its own test.
     systemctl("stop", "gc-counter", ok=None)
