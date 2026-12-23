@@ -32,7 +32,8 @@ usage() {
 # Run the program as the service's user, with nothing but access to the TPM.
 as_service() {
     (cd / && setpriv --reuid=$NAME --regid=$NAME --groups="$group" --no-new-privs \
-        --inh-caps=-all --bounding-set=-all --reset-env "$PROGRAM" "$@")
+        --inh-caps=-all --bounding-set=-all --reset-env \
+        env TSS2_LOG=all+none "$PROGRAM" "$@")
 }
 
 put() { # <mode> <from> <to>: all or nothing, also when the power fails
@@ -136,7 +137,9 @@ END
     put 0644 "$made" "$CONF"
     rm -f "$made"
     put_unit
-    systemctl enable --now --quiet $NAME
+    systemctl enable --quiet $NAME
+    # On its own, because "enable --now" can hide that the start failed.
+    systemctl start $NAME
     echo "The counter service runs. Its user number is $(id -u $NAME)."
 }
 
