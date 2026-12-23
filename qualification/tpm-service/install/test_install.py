@@ -397,11 +397,12 @@ try:
     assert re.fullmatch(r"tpm-[0-9a-f]{16}", name), name
     assert setup("name", PROGRAM, device) == name and traces() == clean
     wrong = "tpm-" + "0" * 16
-    for words in ([], [""], [wrong], [name[:-1]], [name + "0"], ["$(id)"], [name + " x"]):
-        setup("install", "--real-tpm", *words, PROGRAM, device, "gct-anna", ok=False)
+    other, no_name = "not the TPM that was named", "First ask for the TPM's name"
+    for words, why in (([], no_name), ([""], no_name), (["$(id)"], no_name), ([name + " x"], no_name),
+                       ([wrong], other), ([name[:-1]], other), ([name + "0"], other)):
+        said = setup("install", "--real-tpm", *words, PROGRAM, device, "gct-anna", ok=False)
+        assert why in said and "undone" not in said, (words, said)
         assert traces() == clean, words
-    said = setup("install", "--real-tpm", wrong, PROGRAM, device, "gct-anna", ok=False)
-    assert "not the TPM that was named" in said, said
     setup("install", "--real-tpm", name, PROGRAM, device, "gct-anna")
     service_number = pwd.getpwnam("gc-counter").pw_uid
     assert f'GC_NAMED="--real-tpm {name}"' in CONF.read_text()
