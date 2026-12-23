@@ -16,7 +16,8 @@ device=/dev/tpmrm0
 number=0x1804743
 
 if [ "$(id -u)" -eq 0 ]; then
-    if [ -z "${SUDO_UID:-}" ] || [ "$SUDO_UID" -eq 0 ]; then
+    # Called by root itself, it would come back here as root, without this.
+    if [ -z "${SUDO_UID:-}" ]; then
         echo "Run this with sudo, from your own account." >&2
         exit 1
     fi
