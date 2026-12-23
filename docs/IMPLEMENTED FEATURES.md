@@ -2,8 +2,8 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.4 |
-| Last edited | 2026-12-23T04:30:15+00:00 |
+| Internal document revision | rev.5 |
+| Last edited | 2026-12-23T04:57:15+00:00 |
 | External document version | Not assigned |
 
 Nothing here protects real secrets. "Implemented" means that the code is on `main` and its tests pass on GitHub's Linux runners.
@@ -20,6 +20,7 @@ Nothing here protects real secrets. "Implemented" means that the code is on `mai
 | Counter service for several users | [`qualification/counter-service`](../qualification/counter-service/README.md) | Test only: in memory. Tells users apart, not programs. |
 | Counter service with a TPM | [`qualification/tpm-service`](../qualification/tpm-service/README.md) | Test only: simulated TPM. Survives sudden stops, lost messages and restored files. |
 | Installer for that service | [`qualification/tpm-service/install`](../qualification/tpm-service/install/README.md) | Test only: tried on throwaway machines. Refuses a real TPM. |
+| Recovery from a lost counter | [`RECOVERY.md`](../qualification/tpm-service/install/RECOVERY.md) | Tried in simulation: cleared TPM, old files, lost disk, new computer, reached limit |
 
 ## Platforms
 

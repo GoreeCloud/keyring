@@ -2,8 +2,8 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.5 |
-| Last edited | 2026-12-23T04:30:15+00:00 |
+| Internal document revision | rev.6 |
+| Last edited | 2026-12-23T04:57:15+00:00 |
 | External document version | Not assigned |
 
 None of this exists yet. Order and gates are in [the roadmap](ROADMAP.md).
@@ -13,7 +13,7 @@ None of this exists yet. Order and gates are in [the roadmap](ROADMAP.md).
 | 1 | A real counter for Vault on machines with a TPM | A chosen write limit for the TPM model, an owner for its secret, a recovery path, the owner's approval for that machine | Power loss, restored files and a lost TPM are tested on that hardware |
 | 1 | A counter for personal devices without a TPM, such as phones | A design decision; hosted servers need none, because they [never open chambers](GENERATION-COUNTER.md#machines-without-a-tpm) | Restoring the device cannot bring back an older state unnoticed |
 | 1 | One chamber used on several devices | A design decision | A save on one device is accepted on the others, and an older one is still refused |
-| 1 | Using a real TPM | The owner's approval for the machine, a write limit for its model, a place for the TPM owner's authority, and a recovery path that has been tried | The installation test passes on that machine, also across a restart, and nothing else in the TPM changes |
+| 1 | Using a real TPM | The owner's approval for the machine and for the [proposals](GENERATION-COUNTER.md#proposals-for-the-first-real-tpm) | The installation test passes on that machine, also across a restart, and nothing else in the TPM changes |
 | 2 | Telling programs of one user apart | Sandboxed apps, or a separate user for each program | A program without a grant is refused although it runs as the same user |
 | 2 | Encrypted local credential store with separate collections | Key custody and unlock | Damage, crash, wrong-user and restore tests pass |
 | 2 | Secret Service on Linux | Local daemon | Common Linux apps can store and read, and cannot read each other's items without a grant |

@@ -12,6 +12,7 @@ const USAGE: &str = "TEST ONLY: works with a simulated TPM on this machine, and 
   tpm-counter-service set-up <folder> <TPM> <warn at> <stop at>
   tpm-counter-service serve <folder> <socket folder> <TPM> <warn at> <stop at> <user number>...
   tpm-counter-service forget <folder> <TPM>
+  tpm-counter-service discard-lost <TPM>
 <TPM> is a port number of swtpm, or a virtual device such as /dev/tpmrm1.
 Ask it with `counter-service ask`.";
 
@@ -47,7 +48,13 @@ fn run(words: &[&str]) -> Result<(), String> {
             println!("The counter is ready.");
             Ok(())
         }
-        ["forget", folder, tpm] => TpmCounter::forget(Path::new(folder), &address(tpm)?),
+        ["forget", folder, tpm] => {
+            if let Some(writes) = TpmCounter::forget(Path::new(folder), &address(tpm)?)? {
+                println!("The counter had written {writes} times to this TPM.");
+            }
+            Ok(())
+        }
+        ["discard-lost", tpm] => TpmCounter::discard_lost(&address(tpm)?),
         ["serve", folder, sockets, tpm, warn, stop, allowed @ ..] => {
             let allowed: Result<Vec<u32>, _> = allowed.iter().map(|u| u.parse()).collect();
             let policy = allowed.ok().and_then(Policy::new);

@@ -42,17 +42,30 @@ fn save(next: u64) -> Request {
 }
 
 /// Two neighbouring ports, because the TPM library also uses the next one up.
+/// They are below those that Linux gives to outgoing connections. Otherwise one
+/// of these could take the port while the simulator has no power.
 fn ports() -> (TcpListener, TcpListener) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     loop {
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = first.local_addr().unwrap().port();
-        if let Some(Ok(second)) = port
-            .checked_add(1)
-            .map(|port| TcpListener::bind(("127.0.0.1", port)))
-        {
+        let own = std::process::id().wrapping_mul(64); // apart from a neighbour's
+        let step = own.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + (step % 6_000) as u16 * 2;
+        let bind = |port| TcpListener::bind(("127.0.0.1", port));
+        if let (Ok(first), Ok(second)) = (bind(port), bind(port + 1)) {
             return (first, second);
         }
     }
+}
+
+/// Whether somebody listens there. Asking the kernel disturbs nobody, unlike a
+/// connection.
+fn listening(port: u16) -> bool {
+    let place = format!(":{port:04X}");
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    table.lines().any(|line| {
+        let mut words = line.split_whitespace().skip(1);
+        words.next().is_some_and(|own| own.ends_with(&place)) && words.nth(1) == Some("0A")
+    })
 }
 
 fn address(port: u16) -> String {
@@ -99,26 +112,40 @@ impl Sim {
     }
 
     fn power_on(&mut self) {
-        let child = Command::new("swtpm")
-            .args(["socket", "--tpm2", "--flags", "not-need-init,startup-clear"])
-            .arg("--tpmstate")
-            .arg(format!("dir={}", self.dir.join("tpm").display()))
-            .arg("--server")
-            .arg(format!("type=tcp,port={},disconnect", self.port))
-            .arg("--ctrl")
-            .arg(format!("type=tcp,port={}", self.port + 1))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.tpm = Some(child);
-        for _ in 0..200 {
-            if TcpStream::connect(("127.0.0.1", self.port + 1)).is_ok() {
-                return;
+        let mut said = String::new();
+        // Its port can still be busy for a moment. That has nothing to do with
+        // what is tested, so it may try again.
+        for _ in 0..5 {
+            let child = Command::new("swtpm")
+                .args(["socket", "--tpm2", "--flags", "not-need-init,startup-clear"])
+                .arg("--tpmstate")
+                .arg(format!("dir={}", self.dir.join("tpm").display()))
+                .arg("--server")
+                .arg(format!("type=tcp,port={},disconnect", self.port))
+                .arg("--ctrl")
+                .arg(format!("type=tcp,port={}", self.port + 1))
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            self.tpm = Some(child);
+
+            for _ in 0..200 {
+                if self.tpm.as_mut().unwrap().try_wait().unwrap().is_some() {
+                    let done = self.tpm.take().unwrap().wait_with_output().unwrap();
+                    said = String::from_utf8_lossy(&done.stderr).into_owned();
+                    break;
+                }
+                // It opens them one after the other.
+                if listening(self.port) && listening(self.port + 1) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(10));
+            self.cut_power();
+            thread::sleep(Duration::from_millis(50));
         }
-        panic!("the simulator did not start");
+        panic!("the simulator did not start: {said}");
     }
 
     fn cut_power(&mut self) {
@@ -707,15 +734,54 @@ fn a_forgotten_counter_leaves_nothing_behind() {
     assert!(TpmCounter::forget(&sim.home(), &tpm).is_err());
     assert!(counter.exists());
     sim.power_on();
-    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(()));
+    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(Some(2)));
     assert!(!counter.exists());
     // Stopped halfway: the TPM has forgotten, the files are still there.
     copy(&kept, &counter);
     assert!(sim.refusal().contains("does not hold this counter"));
-    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(()));
+    assert_eq!(TpmCounter::forget(&sim.home(), &tpm), Ok(None));
     assert!(sim.set_up(), "a new counter can be made");
     let client = sim.start();
     assert_eq!(client.ask(Request::Read(STORE)), Ok(Answer::Unknown));
+}
+
+/// The disk is lost and the TPM is not. Nobody has the secret any more.
+#[test]
+fn a_counter_whose_files_are_lost_can_be_replaced_deliberately() {
+    let mut sim = Sim::new();
+    let counter = sim.home().join("counter");
+    let tpm = address(sim.port);
+    assert!(sim.set_up());
+    let client = sim.start();
+    client.ask(Request::Register(STORE, mark(1))).unwrap();
+    stop(&mut sim.service);
+    // Only the secret is lost: the rest must stay, somebody may find a copy.
+    let (secret, kept) = (counter.join("secret"), sim.dir.join("kept"));
+    fs::rename(&secret, &kept).unwrap();
+    let set_up = || {
+        let mut command = sim.program("set-up", [2_500, 3_125], &[]);
+        command.env("TSS2_LOG", "all+none"); // only what the program says
+        String::from_utf8(command.output().unwrap().stderr).unwrap()
+    };
+    assert!(set_up().contains("its files are not here"));
+    assert!(!secret.exists());
+    fs::rename(&kept, &secret).unwrap();
+    assert_eq!(set_up(), "", "nothing was lost");
+
+    fs::remove_dir_all(&counter).unwrap();
+    assert!(set_up().contains("its files are not here"));
+    assert!(!counter.exists(), "no useless secret is left");
+    sim.cut_power();
+    assert!(TpmCounter::discard_lost(&tpm).is_err());
+    sim.power_on();
+    assert_eq!(TpmCounter::discard_lost(&tpm), Ok(()));
+    assert!(TpmCounter::discard_lost(&tpm).is_err(), "there is none now");
+    assert!(sim.set_up());
+    let client = sim.start();
+    // It knows nothing of the old one, so nobody is told that an old save is current.
+    assert_eq!(client.ask(Request::Read(STORE)), Ok(Answer::Unknown));
+    let register = Request::Register(StoreLabel([8; 16]), mark(1));
+    assert_eq!(client.ask(register), Ok(Answer::Done));
 }
 
 #[test]

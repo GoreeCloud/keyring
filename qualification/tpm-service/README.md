@@ -5,7 +5,7 @@ The [counter service](../counter-service/README.md) with the [TPM counter](../tp
 ## What it adds
 
 - **Set-up.** `set-up` makes a private folder, a random secret for the TPM value, and an empty counter. If the counter is there already it changes nothing, and it can be repeated if it was interrupted.
-- **Forgetting.** `forget` deletes the counter from the TPM and then its files, but only if they belong together.
+- **Forgetting.** `forget` deletes the counter from the TPM and then its files, but only if they belong together. `discard-lost` clears a counter whose files are gone. [Recovery](install/RECOVERY.md) needs both.
 - **Recovery without a restart.** After an unclear TPM write the counter refuses everything until it is opened again. The service does that before it answers the next request.
 - **No guesses.** While the TPM does not answer, every request is answered with "unavailable", also questions about wear and room.
 - **A reason.** If it cannot start, it says why: files restored from a backup, a cleared TPM, a damaged secret, or no answer.

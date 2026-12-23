@@ -13,7 +13,7 @@ use tss_esapi::handles::{NvIndexHandle, NvIndexTpmHandle, TpmHandle};
 use tss_esapi::interface_types::algorithm::HashingAlgorithm;
 use tss_esapi::interface_types::resource_handles::{NvAuth, Provision};
 use tss_esapi::interface_types::session_handles::AuthSession;
-use tss_esapi::structures::{Auth, MaxNvBuffer, NvPublicBuilder, SymmetricDefinition};
+use tss_esapi::structures::{Auth, MaxNvBuffer, NvPublic, NvPublicBuilder, SymmetricDefinition};
 use tss_esapi::{Context, TctiNameConf};
 
 const SIZE: usize = 32;
@@ -49,22 +49,28 @@ impl TpmCell {
         connect().map_err(|_| ConnectError::Unavailable)
     }
 
-    /// Create the index. Fails if it exists; never replaces one.
-    pub fn create(&mut self) -> Result<(), CellError> {
+    /// What the index looks like, before or after its first write.
+    fn described(&self, written: bool) -> Result<NvPublic, CellError> {
         let attributes = NvIndexAttributesBuilder::new()
             .with_auth_read(true)
             .with_auth_write(true)
             // A random 32-byte secret needs no lockout, and must not cause one.
             .with_no_da(true)
+            .with_written(written)
             .build()
             .map_err(unavailable)?;
-        let public = NvPublicBuilder::new()
+        NvPublicBuilder::new()
             .with_nv_index(self.index)
             .with_index_name_algorithm(HashingAlgorithm::Sha256)
             .with_index_attributes(attributes)
             .with_data_area_size(SIZE)
             .build()
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+    }
+
+    /// Create the index. Fails if it exists; never replaces one.
+    pub fn create(&mut self) -> Result<(), CellError> {
+        let public = self.described(false)?;
         let auth = self.auth.clone();
         self.context
             .execute_with_session(Some(AuthSession::Password), |context| {
@@ -82,6 +88,34 @@ impl TpmCell {
             Ok(_) | Err(CellError::Missing) => {}
             Err(error) => return Err(error),
         }
+        self.undefine()
+    }
+
+    /// Whether the index exists, whoever made it.
+    pub fn present(&mut self) -> Result<bool, CellError> {
+        match self.handle() {
+            Ok(_) => Ok(true),
+            Err(CellError::Missing) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Remove an index whose secret is lost. It must look exactly like one that
+    /// this module makes. That does not prove who made it, so this must be a
+    /// person's decision.
+    pub fn discard(&mut self) -> Result<(), CellError> {
+        let handle = self.handle()?;
+        let (public, _) = self
+            .context
+            .execute_without_session(|context| context.nv_read_public(handle))
+            .map_err(unavailable)?;
+        if public != self.described(public.attributes().written())? {
+            return Err(CellError::Unavailable);
+        }
+        self.undefine()
+    }
+
+    fn undefine(&mut self) -> Result<(), CellError> {
         let handle = self.handle()?;
         self.context
             .execute_with_session(Some(AuthSession::Password), |context| {

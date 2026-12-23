@@ -317,6 +317,70 @@ try:
     setup("remove", "--forget-counter")
     assert traces() == clean
 
+    def installed_with_a_save():
+        setup("install", PROGRAM, device, "gct-anna", "gct-ben")
+        number = pwd.getpwnam("gc-counter").pw_uid
+        globals()["service_number"] = number
+        assert ask("gct-anna", "read", 1) == "Unknown", "a new counter knows no store"
+        assert ask("gct-anna", "register", 1, 1) == "Done"
+
+    step("recovery: the TPM was cleared, or the main board replaced")
+    installed_with_a_save()
+    systemctl("stop", "gc-counter")
+    cut_power()
+    shutil.rmtree(chip_folder)
+    chip_folder.mkdir()
+    assert f"/dev/tpmrm{power_on()}" == device
+    systemctl("start", "gc-counter", ok=False)
+    assert "does not hold this counter" in run("journalctl", "-u", "gc-counter", "-n", "30", "-o", "cat")
+    systemctl("stop", "gc-counter")
+    setup("remove", "--forget-counter")
+    installed_with_a_save()
+
+    step("recovery: only an older copy of the files is left")
+    systemctl("stop", "gc-counter")
+    shutil.rmtree(old)
+    run("cp", "-a", STATE / "counter", old)
+    systemctl("start", "gc-counter")
+    assert ask("gct-anna", "advance", 1, 1, 1, 2) == "Done"
+    systemctl("stop", "gc-counter")
+    shutil.rmtree(STATE / "counter")
+    run("cp", "-a", old, STATE / "counter")
+    systemctl("start", "gc-counter", ok=False)
+    systemctl("stop", "gc-counter")
+    setup("remove", "--forget-counter")
+    installed_with_a_save()
+
+    step("recovery: the disk is lost, the TPM is not")
+    setup("discard-lost-counter", PROGRAM, device, ok=False)
+    setup("remove")
+    setup("discard-lost-counter", PROGRAM, device, ok=False)
+    shutil.rmtree(STATE)
+    run("userdel", "gc-counter")
+    orphan = traces()
+    assert orphan[:2] == clean[:2] and orphan[2] != clean[2]
+    assert "files are not here" in setup("install", PROGRAM, device, "gct-anna", ok=False)
+    assert traces() == orphan, "a refused installation leaves nothing"
+    setup("discard-lost-counter", ok=False)
+    setup("discard-lost-counter", "/bin/false", device, ok=False)
+    assert traces() == orphan
+    setup("discard-lost-counter", PROGRAM, device)
+    assert traces() == clean
+    setup("discard-lost-counter", PROGRAM, device, ok=False)
+    installed_with_a_save()
+
+    step("recovery: the write limit is reached")
+    settings = CONF.read_text()
+    CONF.write_text(settings.replace("GC_WARN=2500", "GC_WARN=1").replace("GC_STOP=3125", "GC_STOP=2"))
+    systemctl("restart", "gc-counter")
+    assert ask("gct-anna", "advance", 1, 1, 1, 2) == "Exhausted"
+    assert generation() == 1
+    CONF.write_text(settings)
+    systemctl("restart", "gc-counter")
+    assert ask("gct-anna", "advance", 1, 1, 1, 2) == "Done"
+    assert "had written 3 times" in setup("remove", "--forget-counter")
+    assert traces() == clean, (traces()[0], traces()[2])
+
     step("an installation that fails or is interrupted leaves nothing")
     half, copy = scratch / "half", scratch / "program"
     shutil.copy(PROGRAM, copy)

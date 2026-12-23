@@ -26,7 +26,10 @@ usage() {
   setup.sh update <program>
   setup.sh remove                    keeps the counter for a later installation
   setup.sh remove --forget-counter   deletes it for good. What relies on it can
-                                     then only be opened after a recovery"
+                                     then only be opened after a recovery
+  setup.sh discard-lost-counter <program> <TPM device>
+                                     clears the TPM of a counter whose files are
+                                     gone for good. Read RECOVERY.md first"
 }
 
 # Run the program as the service's user, with nothing but access to the TPM.
@@ -207,6 +210,16 @@ remove_service() {
     esac
 }
 
+discard_lost_counter() {
+    [ $# -eq 2 ] || usage
+    if [ -e "$STATE/counter" ] || [ -e "$UNIT" ]; then
+        fail "There is a counter on this machine. Use remove --forget-counter."
+    fi
+    "$1" check "$2"
+    "$1" discard-lost "$2"
+    echo "The TPM is free for a new counter."
+}
+
 [ "$(id -u)" -eq 0 ] || usage
 here=$(cd "$(dirname "$0")" && pwd)
 exec 9< /etc/systemd/system
@@ -217,5 +230,6 @@ case $task in
     install) install_service "$@" ;;
     update) update_service "$@" ;;
     remove) remove_service "$@" ;;
+    discard-lost-counter) discard_lost_counter "$@" ;;
     *) usage ;;
 esac

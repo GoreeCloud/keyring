@@ -2,14 +2,15 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.5 |
-| Last edited | 2026-12-23T04:30:15+00:00 |
+| Internal document revision | rev.6 |
+| Last edited | 2026-12-23T04:57:15+00:00 |
 | External document version | Not assigned |
 
 There is no release, package or deployment. Everything below uses synthetic data or a simulated TPM.
 
 ## 2026-12-22
 
+- Added recovery from a lost counter: instructions, and a deliberate way to clear a TPM whose counter files are gone.
 - Added a test installer for the counter service, with its own user and a sandbox. It is tried on throwaway machines and refuses a real TPM.
 - Joined the counter service with the TPM counter, in a simulated TPM. It recovers from a failing TPM without a restart. Found that a real TPM must only be used through its resource manager.
 - Added a test-only local service for the counter. It tells users apart with the kernel's help, takes requests in strict order and limits how fast changes can be made.

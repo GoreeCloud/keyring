@@ -5,7 +5,7 @@ use keyring_tpm_counter_qualification::ledger::{Ledger, LedgerError, WriteLimit}
 use keyring_tpm_counter_qualification::tpm::{ConnectError, TpmCell};
 use keyring_tpm_counter_qualification::{Cell, CellError, Digest};
 use std::io::{BufRead, BufReader};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,6 +17,33 @@ const VAULT: u64 = 1;
 const STORE: StoreLabel = StoreLabel([7; 16]);
 /// Out of the way: the limit has its own tests.
 const LIMIT: WriteLimit = WriteLimit::new(1_000_000, 2_000_000).unwrap();
+
+/// Two neighbouring ports, because the TPM library also uses the next one up.
+/// They are below those that Linux gives to outgoing connections. Otherwise one
+/// of these could take the port while the simulator has no power.
+fn ports() -> (TcpListener, TcpListener) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let own = std::process::id().wrapping_mul(64); // apart from a neighbour's
+        let step = own.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + (step % 6_000) as u16 * 2;
+        let bind = |port| TcpListener::bind(("127.0.0.1", port));
+        if let (Ok(first), Ok(second)) = (bind(port), bind(port + 1)) {
+            return (first, second);
+        }
+    }
+}
+
+/// Whether somebody listens there. Asking the kernel disturbs nobody, unlike a
+/// connection.
+fn listening(port: u16) -> bool {
+    let place = format!(":{port:04X}");
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    table.lines().any(|line| {
+        let mut words = line.split_whitespace().skip(1);
+        words.next().is_some_and(|own| own.ends_with(&place)) && words.nth(1) == Some("0A")
+    })
+}
 
 /// One simulated TPM with its own state and counter directory.
 struct Sim {
@@ -36,14 +63,7 @@ impl Sim {
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(dir.join("tpm")).unwrap();
         std::fs::create_dir(dir.join("counter")).unwrap();
-        // The library also uses the next port up.
-        let port = loop {
-            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = probe.local_addr().unwrap().port();
-            if port < 65000 && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
-                break port;
-            }
-        };
+        let port = ports().0.local_addr().unwrap().port();
         let mut sim = Self {
             dir,
             port,
@@ -54,26 +74,40 @@ impl Sim {
     }
 
     fn start(&mut self) {
-        let child = Command::new("swtpm")
-            .args(["socket", "--tpm2", "--flags", "not-need-init,startup-clear"])
-            .arg("--tpmstate")
-            .arg(format!("dir={}", self.dir.join("tpm").display()))
-            .arg("--server")
-            .arg(format!("type=tcp,port={},disconnect", self.port))
-            .arg("--ctrl")
-            .arg(format!("type=tcp,port={}", self.port + 1))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.child = Some(child);
-        for _ in 0..200 {
-            if TcpStream::connect(("127.0.0.1", self.port + 1)).is_ok() {
-                return;
+        let mut said = String::new();
+        // Its port can still be busy for a moment. That has nothing to do with
+        // what is tested, so it may try again.
+        for _ in 0..5 {
+            let child = Command::new("swtpm")
+                .args(["socket", "--tpm2", "--flags", "not-need-init,startup-clear"])
+                .arg("--tpmstate")
+                .arg(format!("dir={}", self.dir.join("tpm").display()))
+                .arg("--server")
+                .arg(format!("type=tcp,port={},disconnect", self.port))
+                .arg("--ctrl")
+                .arg(format!("type=tcp,port={}", self.port + 1))
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            self.child = Some(child);
+
+            for _ in 0..200 {
+                if self.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+                    let done = self.child.take().unwrap().wait_with_output().unwrap();
+                    said = String::from_utf8_lossy(&done.stderr).into_owned();
+                    break;
+                }
+                // It opens them one after the other.
+                if listening(self.port) && listening(self.port + 1) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            self.cut_power();
+            std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("the simulator did not start");
+        panic!("the simulator did not start: {said}");
     }
 
     /// Cut the power: no shutdown command, no warning.
@@ -338,6 +372,41 @@ fn a_counter_is_only_removed_with_its_own_secret() {
     sim.cell().create().unwrap();
     assert_eq!(sim.cell().remove(), Ok(()));
     assert_eq!(sim.cell().create(), Ok(()));
+}
+
+/// Its secret is lost, for example with the disk. The TPM owner can still remove
+/// it, but nothing that merely has the same number.
+#[test]
+fn a_counter_without_its_secret_can_be_discarded_deliberately() {
+    let sim = Sim::new();
+    let stranger = || TpmCell::simulated(&sim.address(), INDEX, &[0; 32]).unwrap();
+    assert_eq!(stranger().present(), Ok(false));
+    assert_eq!(stranger().discard(), Err(CellError::Missing));
+    drop(sim.set_up());
+    assert_eq!(stranger().present(), Ok(true));
+    assert_eq!(stranger().discard(), Ok(()));
+    assert_eq!(stranger().present(), Ok(false));
+    // Made, but not written yet.
+    sim.cell().create().unwrap();
+    assert_eq!(stranger().discard(), Ok(()));
+
+    let number = format!("{INDEX:#x}");
+    let ours = "authread|authwrite|no_da";
+    for (size, attributes) in [
+        ("32", "authread|authwrite"),
+        ("32", "authread|authwrite|no_da|ownerread"),
+        ("8", ours),
+    ] {
+        let define = ["-C", "o", "-s", size, "-a", attributes, "-p", "x", &number];
+        assert!(sim.tool("tpm2_nvdefine", &define));
+        let refused = stranger().discard();
+        assert_eq!(refused, Err(CellError::Unavailable), "{size} {attributes}");
+        assert!(sim.tool("tpm2_nvundefine", &["-C", "o", &number]));
+    }
+    // The same command makes one that is accepted, so the refusals mean something.
+    let define = ["-C", "o", "-s", "32", "-a", ours, "-p", "x", &number];
+    assert!(sim.tool("tpm2_nvdefine", &define));
+    assert_eq!(stranger().discard(), Ok(()));
 }
 
 /// The measurement that matters for wear: TPM writes for each kind of request.
