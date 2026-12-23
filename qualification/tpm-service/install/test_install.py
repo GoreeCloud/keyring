@@ -483,6 +483,99 @@ try:
         assert ask("gct-anna", "register", 1, 1) == "Done", turn
         setup("remove", "--forget-counter")
         assert traces() == clean, (turn, traces()[0], traces()[2])
+
+    step("one try, as its owner would run it")
+    assert device == "/dev/tpmrm0"
+    kit = SETUP.parent
+    shutil.copy(PROGRAM, kit / "tpm-counter-service")
+    shutil.copy(CLIENT, kit / "counter-service")
+    anna = pwd.getpwnam("gct-anna")
+    os.chown(kit, anna.pw_uid, anna.pw_gid)
+    TRY, NOTES = kit / "try.sh", pathlib.Path("/var/lib/gc-counter-try")
+    as_anna = {**os.environ, "SUDO_UID": str(anna.pw_uid), "SUDO_GID": str(anna.pw_gid),
+               "SUDO_USER": "gct-anna"}
+
+    def attempt(word, ok=True):
+        return run(TRY, word, ok=ok, env=as_anna)
+
+    def restart(start=True):
+        systemctl("stop", "gc-counter")
+        cut_power()
+        assert f"/dev/tpmrm{power_on()}" == device
+        (NOTES / "boot").write_text("another start of the computer")
+        if start:
+            systemctl("start", "gc-counter")
+
+    run(TRY, "begin", ok=False, env={k: v for k, v in as_anna.items() if k != "SUDO_UID"})
+    for word in ("finish", "cancel", "nonsense"):
+        attempt(word, ok=False)
+    assert traces() == clean
+    said = attempt("begin")
+    print(said)
+    assert "WRONG" not in said and "LOOK" not in said and name not in said, said
+    assert "under way" in attempt("begin", ok=False)
+    assert "Restart the computer" in attempt("finish", ok=False)
+    assert systemctl("is-active", "gc-counter") == "active"
+    restart()
+    said = attempt("finish")
+    print(said)
+    assert said.count("  ok: ") == 11 and "WRONG" not in said and "LOOK" not in said, said
+    assert traces() == clean, (traces()[0], traces()[2])
+    assert (kit / "report.txt").stat().st_uid == anna.pw_uid
+
+    step("a try that goes wrong is noticed, and leaves nothing")
+    attempt("begin")
+    restart(start=False)
+    assert "did not start by itself" in attempt("finish", ok=False)
+    assert traces() == clean, (traces()[0], traces()[2])
+    attempt("begin")
+    run("tpm2_nvdefine", "-T", f"device:{device}", "-s", "8", "0x1500099")
+    restart()
+    assert "something else in the TPM changed" in attempt("finish", ok=False)
+    run("tpm2_nvundefine", "-T", f"device:{device}", "0x1500099")
+    assert traces() == clean, (traces()[0], traces()[2])
+    run("gpasswd", "-a", "gct-other", group)
+    assert "could delete the counter: gct-other" in attempt("begin", ok=False)
+    run("gpasswd", "-d", "gct-other", group)
+    assert traces() == clean, (traces()[0], traces()[2])
+    # It does not touch a service that was here before.
+    setup("install", PROGRAM, device, "gct-anna")
+    here_before = traces()
+    assert "here already" in attempt("begin", ok=False)
+    attempt("cancel", ok=False)
+    assert traces() == here_before
+    setup("remove", "--forget-counter")
+    assert traces() == clean
+
+    step("a try that is cut off can be cancelled")
+
+    def cut_off(word, after):
+        going = subprocess.Popen([TRY, word], env=as_anna, start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(after)
+        try:
+            os.killpg(going.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        going.wait()
+        time.sleep(0.3)
+
+    cancelled = 0
+    for turn in range(12):
+        cut_off("begin", 0.1 + turn * 0.12)
+        if NOTES.exists():
+            cancelled += 1
+            attempt("cancel")
+        assert traces() == clean, (turn, traces()[0], traces()[2])
+    for turn in range(10):
+        attempt("begin")
+        restart()
+        cut_off("finish", 0.4 + turn * 0.9)
+        if NOTES.exists():
+            cancelled += 1
+            attempt("cancel")
+        assert traces() == clean, (turn, traces()[0], traces()[2])
+    print(f"{cancelled} of 22 had to be cancelled")
     print("installation test passed")
 except BaseException:
     print(run("journalctl", "-u", "gc-counter", "-n", "40", "--no-pager", ok=None))
