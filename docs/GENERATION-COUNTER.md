@@ -25,7 +25,7 @@ Every other call is refused and changes nothing. A counter that wears out also r
 
 ## Service
 
-[A small local service](../qualification/counter-service/README.md) answers several users of one machine and keeps their stores apart. The kernel tells it which user is asking. It cannot tell apart two programs of the same user. [Joined with the simulated TPM](../qualification/tpm-service/README.md), it keeps every confirmed change when it is killed or the TPM loses power. Both are tests only.
+[A small local service](../qualification/counter-service/README.md) answers several users of one machine and keeps their stores apart. The kernel tells it which user is asking. It cannot tell apart two programs of the same user. [Joined with the simulated TPM](../qualification/tpm-service/README.md), it keeps every confirmed change when it is killed or the TPM loses power. [An installer](../qualification/tpm-service/install/README.md) is tested on throwaway machines. All of this is for tests only.
 
 ## Machines without a TPM
 

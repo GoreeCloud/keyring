@@ -1,10 +1,11 @@
 # Counter service with a TPM
 
-The [counter service](../counter-service/README.md) with the [TPM counter](../tpm-counter/README.md) behind it. **Test only:** it accepts a simulated TPM on the same machine and nothing else. It is not installed anywhere, and Vault does not use it.
+The [counter service](../counter-service/README.md) with the [TPM counter](../tpm-counter/README.md) behind it. **Test only:** it accepts a simulated TPM on the same machine and nothing else. An [installer](install/README.md) is tested on throwaway machines. The service is not installed on any real computer, and Vault does not use it.
 
 ## What it adds
 
-- **Set-up.** `set-up` makes a private folder, a random secret for the TPM value, and an empty counter. It never replaces a counter that exists, and can be repeated if it was interrupted.
+- **Set-up.** `set-up` makes a private folder, a random secret for the TPM value, and an empty counter. If the counter is there already it changes nothing, and it can be repeated if it was interrupted.
+- **Forgetting.** `forget` deletes the counter from the TPM and then its files, but only if they belong together.
 - **Recovery without a restart.** After an unclear TPM write the counter refuses everything until it is opened again. The service does that before it answers the next request.
 - **No guesses.** While the TPM does not answer, every request is answered with "unavailable", also questions about wear and room.
 - **A reason.** If it cannot start, it says why: files restored from a backup, a cleared TPM, a damaged secret, or no answer.
@@ -33,7 +34,7 @@ The [counter service](../counter-service/README.md) with the [TPM counter](../tp
 
 ## Needs a resource manager
 
-A connection that breaks in the middle of a command can leave a session in the TPM. The simulator has room for three. After that it refuses everything until it is restarted, and a test shows this. The resource manager in Linux, `/dev/tpmrm0`, removes such leftovers. The simulator has none, so the test for lost messages does that part itself. **A real TPM must only be used through the resource manager.**
+A connection that breaks in the middle of a command can leave a session in the TPM. The simulator has room for three. After that it refuses everything until it is restarted, and a test shows this. The resource manager in Linux, `/dev/tpmrm0`, removes such leftovers. The simulator has none, so the test for lost messages does that part itself. **A real TPM must only be used through the resource manager.** The [installation test](install/README.md) uses the kernel's own one, and there nothing was left behind.
 
 ## Limits
 

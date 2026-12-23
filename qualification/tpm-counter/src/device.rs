@@ -63,6 +63,7 @@ mod tests {
             ("tpmrm0", "virtual/tpmrm", "1:3\n"),
             ("tpmrm1", "pnp0/00:05/tpmrm", "1:3\n"),
             ("tpmrm2", "virtual/tpmrm", "1:5\n"),
+            ("tpmrm3", "virtual/tpmrm", "0:0\n"),
             ("tpm0", "virtual/tpm", "1:3\n"),
         ] {
             let real = sys.join("devices").join(place).join(name);
@@ -88,6 +89,8 @@ mod tests {
         let (file, link) = (root.join("file"), root.join("link"));
         fs::write(&file, "").unwrap();
         symlink(null, &link).unwrap();
+        // A plain file has the number 0:0.
+        assert!(!is_virtual("tpmrm3", &file, &sys));
         for node in [&file, &link, &root.join("nothing")] {
             assert!(!is_virtual("tpmrm0", node, &sys), "{node:?}");
         }
