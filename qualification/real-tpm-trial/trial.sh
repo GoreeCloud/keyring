@@ -35,7 +35,7 @@ boot=$(cat /proc/sys/kernel/random/boot_id)
 # Fails if any part of it cannot be read.
 inventory() {
     list=$(tpm2_nvreadpublic) || return 1
-    echo "$list" | awk -v ours="$number:" '/^[^ ]/ { skip = ($1 == ours) } !skip'
+    echo "$list" | awk -v ours="$number:" '/^[^ ]/ { skip = ($1 == ours) } NF && !skip'
     keys=$(tpm2_getcap handles-persistent) || return 1
     for key in $(echo "$keys" | sed 's/^- //'); do
         echo "$key"
