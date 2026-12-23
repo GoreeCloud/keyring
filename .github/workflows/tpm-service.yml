@@ -1,10 +1,10 @@
 name: TPM service qualification
 on:
   pull_request:
-    paths: ["qualification/tpm-service/**", "qualification/counter-service/**", "qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-service.yml"]
+    paths: ["qualification/tpm-service/**", "qualification/real-tpm-trial/**", "qualification/counter-service/**", "qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-service.yml"]
   push:
     branches: [main]
-    paths: ["qualification/tpm-service/**", "qualification/counter-service/**", "qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-service.yml"]
+    paths: ["qualification/tpm-service/**", "qualification/real-tpm-trial/**", "qualification/counter-service/**", "qualification/tpm-counter/**", "src/generation.rs", "tests/fixtures/counter-contract-v2.txt", ".github/workflows/tpm-service.yml"]
 permissions:
   contents: read
 jobs:
@@ -46,3 +46,21 @@ jobs:
         working-directory: qualification/tpm-service
       - name: Install, break, update and remove
         run: sudo GC_THROWAWAY_MACHINE=yes timeout 900 python3 -I qualification/tpm-service/install/test_install.py qualification/tpm-service/target/debug/tpm-counter-service qualification/counter-service/target/debug/counter-service
+  # Only with a simulated TPM, also on a virtual machine that is deleted.
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: qualification/real-tpm-trial
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends swtpm swtpm-tools tpm2-tools libtss2-dev pkg-config
+      - run: sudo modprobe tpm_vtpm_proxy
+      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.99.1 fmt -- --check
+      - run: cargo +1.99.1 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.99.1 build --locked
+      - run: sudo GC_THROWAWAY_MACHINE=yes timeout 600 python3 -I test_trial.py target/debug/real-tpm-trial
