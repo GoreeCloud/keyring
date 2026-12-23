@@ -288,6 +288,8 @@ try:
     cut_power()
     setup("remove", "--forget-counter", ok=False)
     assert (STATE / "counter/secret").exists()
+    # While the service holds the old device, a new one gets another number.
+    systemctl("stop", "gc-counter")
     assert f"/dev/tpmrm{power_on()}" == device
     systemctl("reset-failed", "gc-counter", ok=None)
     systemctl("start", "gc-counter")
