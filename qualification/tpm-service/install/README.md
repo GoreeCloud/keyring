@@ -40,6 +40,18 @@ Only with the approval of the computer's owner. First ask what the TPM is called
 - `discard-lost-counter` takes `--real-tpm <name>` too. The other commands know the name from the settings.
 - If the main board was replaced, the TPM has a new name. Use `remove`, delete `/var/lib/gc-counter`, and install again with the new name. Then [recover](RECOVERY.md) as for a new computer.
 
+## One try
+
+`try.sh` tries the service once on a computer with a TPM, with made-up data, and takes everything away again. It names the TPM itself. Put the two built programs next to it, `tpm-counter-service` and `counter-service`. It needs `tpm2-tools`.
+
+```sh
+sudo ./try.sh begin
+sudo reboot
+sudo ./try.sh finish
+```
+
+`begin` installs the service and saves a few times. `finish` checks that it started by itself with the right count, lets it crash once, offers it older files, and removes it. Both compare what others keep in the TPM. `sudo ./try.sh cancel` takes everything away at any time, also after a try that was cut off. What it says is kept in `report.txt`. It does nothing if the service is installed already.
+
 ## Where things are
 
 | Place | Contents |

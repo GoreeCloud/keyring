@@ -10,6 +10,7 @@ There is no release, package or deployment. Everything below uses synthetic data
 
 ## 2026-12-23
 
+- Added a script that tries the installed service once on one computer, across a restart, and takes everything away again.
 - The installer and the service accept one real TPM if its owner has named exactly that one, and check the name each time they start. Every other real TPM is still refused.
 - Tried the counter once on a real TPM, across a restart, with made-up data. The package for this was removed again, with the build option that accepted any TPM.
 
